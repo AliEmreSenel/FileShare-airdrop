@@ -46,6 +46,14 @@ sleep 0.5; [ "$(iw dev | grep -c 'channel 44')" = 0 ]; ok "the channel is left f
 sleep 4.5; pings; ok "and returned to" $?
 ip link set wlan0 down; ip link set wlan0 address 02:11:22:33:44:55; ip link set wlan0 up
 pings; ok "the station's address may change" $?
+off() { # how it's switched off and on; the link ends, and starts only once it's on
+    eval "$2"; soon "grep -q changed /tmp/a.out"; ok "$1: the link ends" $?
+    exec 7>&-; up a; soon "grep -q 'Turn on Wi-Fi' /tmp/a.out"; ok "$1: it says to turn it on" $?
+    eval "$3"; exec 7>&-; up a; meets; ok "$1: it works again" $?
+}
+key=$(echo /sys/class/net/wlan0/phy80211/rfkill*/soft)
+off "Wi-Fi off" "echo 1 >$key" "echo 0 >$key; ip link set wlan0 up"
+off "interface down" "ip link set wlan0 down" "ip link set wlan0 up"
 
 conf='ctrl_interface=/run/wpa\nnetwork={\nssid="net"\nkey_mgmt=NONE\n'
 printf "$conf"'mode=2\nfrequency=5180\n}\n' >/tmp/ap.conf

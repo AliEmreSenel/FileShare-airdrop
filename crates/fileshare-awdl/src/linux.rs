@@ -42,6 +42,9 @@ const BURST: usize = 16;
 const AFTER_SCAN: u64 = 4_000_000;
 /// Looking takes no longer than this, even if nobody says it's over.
 const SCAN: u64 = 20_000_000;
+/// Seconds the station may be down before Wi-Fi counts as off: giving it
+/// another address takes it down for a moment.
+const DOWN: u32 = 3;
 
 fn say(what: serde_json::Value) {
     let mut out = io::stdout().lock();
@@ -123,8 +126,18 @@ fn find(wifi: &mut Wifi) -> io::Result<Place> {
     Ok(Place { station, channel })
 }
 
-/// Whether Wi-Fi is off, by a key or in software.
+/// Whether the interface is, which it is too while it isn't connected.
+fn is_up(station: &str) -> bool {
+    let flags = std::fs::read_to_string(format!("/sys/class/net/{station}/flags"));
+    let flags = flags.map(|f| i32::from_str_radix(f.trim().trim_start_matches("0x"), 16));
+    matches!(flags, Ok(Ok(f)) if f & libc::IFF_UP != 0)
+}
+
+/// Whether Wi-Fi is off: by a key, in software, or its interface alone.
 fn switched_off(station: &str) -> bool {
+    if !is_up(station) {
+        return true;
+    }
     let card = std::fs::read_dir(format!("/sys/class/net/{station}/phy80211"));
     let mut switches = card.into_iter().flatten().flatten();
     switches.any(|s| {
@@ -392,6 +405,7 @@ impl Radio {
         let (mut frame, mut packet) = (vec![0; 16 << 10], vec![0; 4 << 10]);
         let mut event = vec![0; 16 << 10];
         let mut second = tokio::time::interval(Duration::from_secs(1));
+        let mut down = 0;
         loop {
             let now = self.now();
             let room = if self.unsent.is_empty() { BURST } else { 0 };
@@ -427,7 +441,10 @@ impl Radio {
                         (Some(now), None) => now.freq.is_none() && now.phy == self.station.phy,
                         _ => now.as_ref() == Some(&self.station),
                     };
-                    if !same {
+                    down = if is_up(&self.station.name) { 0 } else { down + 1 };
+                    // Switching Wi-Fi off takes down ours as well.
+                    let ours = netlink::is_up_as(self.air.get_ref(), &self.via, self.mac)?;
+                    if !same || !ours || down > DOWN {
                         return Err(changed());
                     }
                 }

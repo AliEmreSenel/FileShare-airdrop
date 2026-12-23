@@ -40,7 +40,8 @@ the card is where Apple's devices spend the most time, all the time.
 Many cards are on one channel at a time, so with the access point there the
 computer couldn't join a network. It goes as soon as anyone looks for
 networks, which comes before joining one, and returns some seconds after. Once
-the computer has joined, the link starts over beside that connection.
+the computer has joined, the link starts over beside that connection. With
+Wi-Fi off there is no link.
 
 ### Beside a network
 
