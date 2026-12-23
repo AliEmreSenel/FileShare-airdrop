@@ -1,8 +1,10 @@
 # The module is built for WebAssembly, where the sockets of tokio are still
-# marked unstable and C code needs a compiler that can make it.
+# marked unstable and C code needs a compiler that can make it, without this
+# computer's headers.
 [target.wasm32-wasip2]
 rustflags = ["--cfg", "tokio_unstable"]
 
 [env]
 CC_wasm32_wasip2 = "clang"
+CFLAGS_wasm32_wasip2 = "-nostdlibinc"
 AR_wasm32_wasip2 = "llvm-ar"
