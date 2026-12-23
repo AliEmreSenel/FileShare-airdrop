@@ -1,0 +1,33 @@
+# One per connection to fileshare-awdl.socket, for as long as it's open.
+[Unit]
+Description=FileShare AirDrop radio
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/bin/fileshare-awdl
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+
+# Raw Wi-Fi frames and network interfaces, and nothing else.
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_PACKET AF_INET6
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryMax=64M

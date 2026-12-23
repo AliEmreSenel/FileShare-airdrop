@@ -1,0 +1,74 @@
+#!/bin/busybox sh
+# Runs in the virtual machine: simulated Wi-Fi cards of one channel each.
+# a (wlan0) and b (wlan1, in a namespace) run the link; the others are the
+# networks they're on, on channels 36 and 44.
+PATH=/bin
+for a in $(/bin/busybox --list); do [ -e /bin/$a ] || /bin/busybox ln -s busybox /bin/$a; done
+mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev; mount -t tmpfs t /run
+mkdir -p /run/netns /tmp
+for m in rfkill libarc4 cfg80211 mac80211 tun; do insmod /mod/$m.ko; done
+insmod /mod/mac80211_hwsim.ko radios=4 channels=1
+insmod /mod/fileshare_awdl.ko
+iw reg set US; sleep 1
+ip link set lo up; ip netns add b
+b="ip netns exec b"
+iw phy "$(basename "$(readlink -f /sys/class/net/wlan1/phy80211)")" set netns name b
+
+failed=0
+ok() { # what, whether
+    if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAILED: $1"; failed=1; fi
+}
+up() { # name, prefix
+    rm -f /tmp/$1.in; mkfifo /tmp/$1.in
+    $2 fileshare-awdl </tmp/$1.in >/tmp/$1.out 2>&1 &
+    case $1 in a) exec 7>/tmp/a.in; echo up >&7 ;; b) exec 8>/tmp/b.in; echo up >&8 ;; esac
+}
+soon() { # up to 20 s for a command to succeed
+    n=0; until eval "$1"; do n=$((n + 1)); [ $n -lt 40 ] || return 1; sleep 0.5; done
+}
+meets() { soon "grep -q 'peers\":\\[\"' /tmp/a.out"; }
+pings() { ping -6 -c 20 -i 0.1 -W 2 -q "$to%awdl0" | grep -q " 0% packet loss"; }
+data() { # KB
+    dd if=/dev/urandom of=/tmp/f bs=1000 count=$1 2>/dev/null; rm -f /tmp/g
+    $b sh -c 'exec 7>&- 8>&-; sleep 20 | nc -l -p 5000 >/tmp/g' & sleep 0.3
+    (exec 7>&- 8>&-; sleep 20 | cat /tmp/f - | nc "$to%awdl0" 5000) &
+    soon 'cmp -s /tmp/f /tmp/g || [ "$(md5sum </tmp/f)" = "$(md5sum </tmp/g)" ]'; r=$?
+    killall nc sleep 2>/dev/null; return $r
+}
+
+network() { # interface, name, more, prefix
+    printf 'ctrl_interface=/run/%s\nnetwork={\nssid="%s"\nkey_mgmt=NONE\n%s\n}\n' $1 $2 "$3" >/tmp/$1.conf
+    $4 wpa_supplicant -B -i $1 -c /tmp/$1.conf >/dev/null
+}
+joined() { soon "$2 iw dev $1 link | grep -q Connected" || soon "$2 iw dev $1 link | grep -q Connected"; }
+network wlan2 net36 "mode=2
+frequency=5180"
+network wlan3 net44 "mode=2
+frequency=5220"
+network wlan0 net36 scan_freq=5180
+network wlan1 net44 scan_freq=5220 "$b"
+joined wlan0; ok "a is on a network on channel 36" $?
+joined wlan1 "$b"; ok "b is on one on channel 44" $?
+up a; up b "$b"
+meets; ok "they meet" $?
+to=$(sed -n 's/.*"address":"\([^"]*\)".*/\1/p' /tmp/b.out | head -1)
+pings; ok "packets arrive" $?
+data 1000; ok "1 MB arrives whole" $?
+iw dev wlan0 link | grep -q Connected; ok "a is still on its network" $?
+killall wpa_supplicant; soon "grep -q changed /tmp/a.out"; ok "without that, the link ends" $?
+exec 7>&-; exec 8>&-; sleep 1
+[ "$(ip -br link | grep -c 'fsawdl\|awdl0')" = 0 ]; ok "nothing is left" $?
+
+# mac80211 has nobody to send a frame as when only monitors are up.
+ip link set wlan0 down
+$b iw dev wlan1 interface add ears type monitor; $b ip link set wlan1 down
+$b ip link set ears up; $b iw dev ears set freq 5220
+iw dev wlan0 interface add fsawdl0 type monitor; ip link set fsawdl0 up; iw dev fsawdl0 set freq 5220
+iw dev wlan2 interface add other type monitor; ip link set wlan2 down; ip link set other up; iw dev other set freq 5220
+heard() { $b inject ears count 2 $2 & sleep 0.3; inject $1 $2 50 >/dev/null; wait $!; }
+heard fsawdl0 02:00:00:00:00:77 | grep -q "^heard 0$"; ok "frames from nobody are dropped" $?
+heard other 02:00:00:00:00:78 | grep -q "^heard 50$"; ok "other programs' are left alone" $?
+
+[ -z "$(dmesg | grep -E 'BUG|Oops|WARNING|RIP:')" ]; ok "the kernel has nothing to complain about" $?
+[ $failed = 0 ] && echo PASSED
+poweroff -f

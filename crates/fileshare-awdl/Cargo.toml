@@ -1,0 +1,12 @@
+[package]
+name = "fileshare-awdl"
+description = "The Wi-Fi link AirDrop runs over (AWDL), beside the computer's own Wi-Fi connection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

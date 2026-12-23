@@ -1,0 +1,8 @@
+{
+  "id": "airdrop",
+  "name": "AirDrop",
+  "version": "0.1.0",
+  "description": "Files to and from iPhones, iPads and Macs nearby. Unofficial: not made or approved by Apple.",
+  "homepage": "https://github.com/AliEmreSenel/FileShare-airdrop",
+  "program": "fileshare-airdrop"
+}

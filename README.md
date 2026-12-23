@@ -1,0 +1,84 @@
+# AirDrop for FileShare
+
+A [FileShare](https://github.com/AliEmreSenel/FileShare) plugin for Linux that
+sends files to iPhones, iPads and Macs nearby, and receives from them, over
+AirDrop. The computer's Wi-Fi stays connected, and the Apple device can be on
+any Wi-Fi network or none.
+
+**Unofficial.** Not made, approved or supported by Apple. AirDrop, iPhone, iPad
+and Mac are Apple's trademarks and only say here what this works with. It's
+written from public research on the protocol, contains nothing of Apple's, and
+may stop working with any update of theirs.
+
+## Install
+
+In FileShare's settings, under *Plugins*, add `AliEmreSenel/FileShare-airdrop`.
+Or:
+
+```sh
+fsh plugin install AliEmreSenel/FileShare-airdrop
+```
+
+Then use *Set up AirDrop* (`fsh plugin use airdrop setup`), once. It asks for
+your password: the Wi-Fi link needs a small service that may send raw Wi-Fi
+frames, and a kernel module for [some networks](#the-kernel-module). See
+[`setup.sh`](setup.sh) for all it does.
+
+## Use
+
+- **Send**: *Look for Apple devices*, then pick one, as with any device in
+  FileShare. On the command line: `fsh plugin use airdrop look`, then
+  `fsh send FILE --to "airdrop://NAME"`.
+- **Receive**: *Receive for 10 minutes*, or always (a switch in the settings).
+  Then share from the iPhone and pick this computer. You're asked before
+  anything is saved.
+
+The Apple device has to be unlocked and set to **Everyone for 10 Minutes**
+(Settings › General › AirDrop). *Contacts Only* needs an identity signed by
+Apple. So neither side knows who the other really is: the name is what the
+device says.
+
+## What it takes
+
+- Linux with systemd and BlueZ, and a Bluetooth adapter that's on.
+- A Wi-Fi card whose driver uses mac80211 and has monitor mode: most Intel,
+  Realtek, MediaTek and Atheros ones. Tried with a Realtek RTL8852AE.
+- That card connected to a Wi-Fi network.
+
+A firewall has to let in 8771/tcp and 5353/udp on the interface `awdl0`.
+
+### The kernel module
+
+Apple devices meet on channels 6, 44 and 149. When the computer's network is
+on another, the card has to visit those for a moment at a time, and Linux holds
+back all data during such visits. The [module](linux-module/fileshare_awdl.c)
+lets just these frames through. Setting up builds it if `dkms` and the kernel's
+headers are there, and rebuilds follow each new kernel. Without it, only
+devices that come to your network's channel are found.
+
+## Remove
+
+```sh
+sudo ~/.local/share/fileshare/plugins/airdrop/setup.sh --remove
+fsh plugin remove airdrop
+```
+
+## Build
+
+```sh
+./package.sh
+fsh plugin install dist/FileShare-airdrop-linux-x86_64.tar.gz
+```
+
+| | |
+| --- | --- |
+| `crates/fileshare-airdrop` | The plugin: waking devices over Bluetooth, finding them, AirDrop's requests |
+| `crates/fileshare-awdl` | The Wi-Fi link, a service of its own because it needs privileges |
+| `linux-module` | The kernel module |
+| `tests/vm` | Both on simulated Wi-Fi cards in a virtual machine: `tests/vm/run.sh` |
+
+[How it works](docs/HOW.md), and what it took.
+
+## License
+
+AGPL-3.0-or-later. The kernel module: GPL-2.0.

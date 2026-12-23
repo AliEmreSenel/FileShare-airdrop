@@ -1,0 +1,573 @@
+//! One node on the link: whom it follows, and when it may talk to whom. It's
+//! told the time and what the radio hears, and touches neither.
+//!
+//! Time is cut into slots of 64 TU (65.5 ms), and every node announces the
+//! channel it's on in each of sixteen. An iPhone gives AWDL three or four
+//! of them until there's something to transfer.
+//!
+//! The radio belongs to the computer's Wi-Fi connection. Others are met in
+//! the slots they spend on its channel: AWDL's own are 6, 44 and 149, and a
+//! device adds its own network's. To meet the others too, the radio visits one
+//! of AWDL's own, if it can, never for two slots in a row.
+
+use crate::pace::{Pace, TOP};
+use crate::wire::{self, Advert, Election, Heard, Mac, Own, Packet, Sequence, SLOTS, TU};
+use std::collections::{BTreeMap, VecDeque};
+
+/// AWDL's own channels: each node is on all of them now and then.
+pub const SOCIAL: [u8; 3] = [44, 6, 149];
+/// The slot in which even those with nothing to do are on each of them.
+const RESTING: [usize; 3] = [10, 8, 2];
+const SLOT: u64 = 64 * TU;
+/// How far data stays from where a slot begins and ends.
+const GUARD: u64 = 3 * TU;
+const ADVERT_EVERY: u64 = 110 * TU;
+const SECOND: u64 = 1_000_000;
+/// A busy iPhone can miss several slots.
+const SILENT: u64 = 5 * SECOND;
+/// Looking takes one slot in so many.
+const SEARCH_ONE_IN: u64 = 4;
+/// Packets that couldn't go for this long never do.
+const STALE: u64 = 2 * SECOND;
+/// Weaker than this is too far away for AirDrop (dBm).
+const FAINT: i8 = -75;
+const MAX_PEERS: usize = 256;
+const QUEUE: usize = 128;
+const FAR: u32 = 10;
+/// In the second byte of a frame: it was sent before, in vain.
+const RETRY: u8 = 0x08;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Out {
+    /// Broadcast what we say about ourselves.
+    Advertise(Vec<u8>),
+    Data(Vec<u8>),
+    /// For the computer.
+    Deliver(Packet),
+    /// Somebody can be reached, or no longer.
+    Up(Mac),
+    Down(Mac),
+}
+
+struct Peer {
+    heard: u64,
+    /// Its clock: when a slot began, and which.
+    clock: (i64, u16),
+    election: Election,
+    sequence: Sequence,
+    full: bool,
+    versioned: bool,
+}
+
+impl Peer {
+    /// It has introduced itself. Until then it doesn't count.
+    fn known(&self) -> bool {
+        self.full && self.versioned
+    }
+}
+
+pub struct Node {
+    addr: Mac,
+    name: String,
+    /// The channel of the computer's Wi-Fi connection.
+    home: u8,
+    /// The one other channel the radio visits.
+    away: Option<u8>,
+    /// Where the radio is.
+    pub here: u8,
+    /// When the slot of quarter `count` began.
+    began: i64,
+    count: u16,
+    election: Election,
+    /// The channel we're on in each slot, while following someone.
+    slots: Option<Sequence>,
+    peers: BTreeMap<Mac, Peer>,
+    waiting: VecDeque<(u64, Packet)>,
+    /// From those who haven't introduced themselves: an answer couldn't
+    /// reach them yet.
+    early: VecDeque<(u64, Packet)>,
+    /// How fast others may send during visits.
+    pace: Pace,
+    seq: u16,
+    data_count: u16,
+    next_advert: u64,
+    next_full: u64,
+    next_second: u64,
+}
+
+impl Node {
+    pub fn new(addr: Mac, name: &str, home: u8, away: Option<u8>, now: u64) -> Self {
+        Self {
+            addr,
+            name: name.into(),
+            home,
+            away,
+            here: home,
+            began: now as i64,
+            count: 0,
+            election: Election::own(addr),
+            slots: None,
+            peers: BTreeMap::new(),
+            waiting: VecDeque::new(),
+            early: VecDeque::new(),
+            pace: Pace::new(),
+            seq: 0,
+            data_count: 0,
+            next_advert: now,
+            next_full: now,
+            next_second: now + SECOND,
+        }
+    }
+
+    // ---- time ---------------------------------------------------------------
+
+    fn since(&self, t: u64) -> u64 {
+        (t as i64 - self.began).max(0) as u64
+    }
+
+    /// Slots counted so far, by the clock we follow.
+    fn slot(&self, t: u64) -> u64 {
+        u64::from(self.count / 4) + self.since(t) / SLOT
+    }
+
+    /// Until the next slot.
+    fn left(&self, t: u64) -> u64 {
+        SLOT - self.since(t) % SLOT
+    }
+
+    // ---- channels -----------------------------------------------------------
+
+    /// The channel to be on in slot `slot`: home, but for visits.
+    fn channel(&self, slot: u64) -> u8 {
+        if let Some(slots) = self.slots {
+            return slots[slot as usize % SLOTS];
+        }
+        // A different one of the sixteen each time round.
+        let turn = slot + slot / SLOTS as u64;
+        let looking = self.away.filter(|_| turn.is_multiple_of(SEARCH_ONE_IN));
+        looking.unwrap_or(self.home)
+    }
+
+    /// The channel the radio has to visit at `t`, if any, and when that
+    /// slot ends.
+    pub fn visit(&self, t: u64) -> (Option<u8>, u64) {
+        let c = self.channel(self.slot(t));
+        ((c != self.home).then_some(c), t + self.left(t))
+    }
+
+    /// Where we'll be, to meet one who is there. First the slot they keep when
+    /// they fall silent, or we'd lose them then.
+    fn meet(&self, theirs: Sequence) -> Sequence {
+        let mut ours = [self.home; SLOTS];
+        let social = SOCIAL.iter().position(|c| self.away == Some(*c));
+        let first = social.map_or(0, |i| RESTING[i]);
+        for i in (first..first + SLOTS).map(|i| i % SLOTS) {
+            let beside = [ours[(i + SLOTS - 1) % SLOTS], ours[(i + 1) % SLOTS]];
+            if self.away == Some(theirs[i]) && !beside.contains(&theirs[i]) {
+                ours[i] = theirs[i];
+            }
+        }
+        ours
+    }
+
+    // ---- in -----------------------------------------------------------------
+
+    /// The radio heard an 802.11 frame.
+    pub fn heard(&mut self, now: u64, signal: Option<i8>, frame: &[u8], out: &mut Vec<Out>) {
+        match wire::parse(frame) {
+            Some(Heard::Advert(from, a)) if from != self.addr && !wire::multicast(from) => {
+                if signal.is_none_or(|s| s >= FAINT) {
+                    self.introduced(now, from, a, out);
+                }
+            }
+            Some(Heard::Data(from, packets)) if from != self.addr => {
+                let known = self.peers.get_mut(&from).is_some_and(|p| {
+                    p.heard = now;
+                    p.known()
+                });
+                let us = self.addr;
+                if frame[4..10] == us {
+                    self.pace.heard(frame[1] & RETRY != 0);
+                }
+                for p in packets {
+                    if p.to != us && !wire::multicast(p.to) {
+                        continue;
+                    }
+                    if known {
+                        out.push(Out::Deliver(p));
+                    } else if self.early.len() < QUEUE && p.from == from {
+                        self.early.push_back((now, p));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn introduced(&mut self, now: u64, from: Mac, a: Advert, out: &mut Vec<Out>) {
+        if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&from) {
+            // Made-up peers can't keep a real one out.
+            let oldest = self.peers.iter().min_by_key(|(_, p)| p.heard);
+            let oldest = *oldest.expect("there are many").0;
+            self.forget(oldest, out);
+        }
+        let peer = self.peers.entry(from).or_insert_with(|| Peer {
+            heard: now,
+            clock: (now as i64, 0),
+            election: Election::own(from),
+            sequence: [0; SLOTS],
+            full: false,
+            versioned: false,
+        });
+        let before = peer.known();
+        peer.heard = now;
+        peer.full |= a.full;
+        peer.versioned |= a.versioned;
+        peer.election = a.election.unwrap_or(peer.election);
+        peer.sequence = a.sequence.unwrap_or(peer.sequence);
+        let new = peer.known() && !before;
+        if let Some((to_slot, count)) = a.time {
+            let gone = 64 - u64::from(to_slot.min(64));
+            peer.clock = (now as i64 - (gone * TU) as i64, count & !3);
+            if self.election.sync == from {
+                (self.began, self.count) = peer.clock;
+            }
+        }
+        if new {
+            self.follow();
+            out.push(Out::Up(from));
+            let early = std::mem::take(&mut self.early);
+            for (at, p) in early {
+                if p.from == from {
+                    out.push(Out::Deliver(p));
+                } else {
+                    self.early.push_back((at, p));
+                }
+            }
+        }
+    }
+
+    /// Room for the computer to send more.
+    pub fn room(&self) -> bool {
+        self.waiting.len() < QUEUE
+    }
+
+    /// The computer sends a packet.
+    pub fn send(&mut self, now: u64, packet: Packet) {
+        if wire::multicast(packet.to) || self.peers.contains_key(&packet.to) {
+            self.waiting.push_back((now, packet));
+        }
+    }
+
+    // ---- out ----------------------------------------------------------------
+
+    fn forget(&mut self, mac: Mac, out: &mut Vec<Out>) {
+        if self.peers.remove(&mac).is_some_and(|p| p.known()) {
+            out.push(Out::Down(mac));
+        }
+        self.waiting.retain(|(_, p)| p.to != mac);
+    }
+
+    /// Do what's due. With at most `room` packets; the time to be called
+    /// again, if nothing happens before.
+    pub fn poll(&mut self, now: u64, room: usize, out: &mut Vec<Out>) -> u64 {
+        if now >= self.next_second {
+            self.next_second = now + SECOND;
+            self.pace.second(now);
+            let gone = self.peers.iter().filter(|(_, p)| now - p.heard > SILENT);
+            for mac in gone.map(|(m, _)| *m).collect::<Vec<_>>() {
+                self.forget(mac, out);
+            }
+            self.waiting.retain(|(at, _)| now - at < STALE);
+            self.early.retain(|(at, _)| now - at < STALE);
+            self.follow();
+        }
+        for (full, every) in [(false, ADVERT_EVERY), (true, self.left(now) + SLOT / 2)] {
+            let next = if full {
+                &mut self.next_full
+            } else {
+                &mut self.next_advert
+            };
+            if now < *next {
+                continue;
+            }
+            // The full ones go in the middle of each slot.
+            *next = now + every;
+            if self.here == self.channel(self.slot(now)) {
+                let frame = self.advert(now, full);
+                out.push(Out::Advertise(frame));
+            }
+        }
+        let mut sent = 0;
+        let mut i = 0;
+        while sent < room && i < self.waiting.len() {
+            if self.may_send(now, self.waiting[i].1.to) {
+                let (_, p) = self.waiting.remove(i).expect("it's there");
+                let (seq, count) = (self.seq(), self.data_count);
+                self.data_count = count.wrapping_add(1);
+                out.push(Out::Data(wire::data(&p, seq, count)));
+                sent += 1;
+            } else {
+                i += 1;
+            }
+        }
+        // Something can change at the start of a slot, and past the guard.
+        let slot = now + self.left(now);
+        let guard = (slot + GUARD).saturating_sub(SLOT);
+        let turn = if guard > now { guard } else { slot };
+        turn.min(self.next_second)
+            .min(self.next_advert)
+            .min(self.next_full)
+    }
+
+    fn may_send(&self, now: u64, to: Mac) -> bool {
+        let there = |t: u64| {
+            let slot = self.slot(t);
+            let peer = self.peers.get(&to);
+            self.channel(slot) == self.here
+                && (wire::multicast(to)
+                    || peer.is_some_and(|p| p.sequence[slot as usize % SLOTS] == self.here))
+        };
+        there(now)
+            && (self.left(now) >= GUARD || there(now + SLOT))
+            && (SLOT - self.left(now) >= GUARD || there(now.saturating_sub(SLOT)))
+    }
+
+    fn seq(&mut self) -> u16 {
+        self.seq = (self.seq + 1) & 0xfff;
+        self.seq
+    }
+
+    fn advert(&mut self, now: u64, full: bool) -> Vec<u8> {
+        let seq = self.seq();
+        let tu = self.since(now) / TU;
+        let own = Own {
+            addr: self.addr,
+            name: &self.name,
+            channel: self.here,
+            time: (
+                (64 - tu % 64) as u16,
+                (u64::from(self.count) + tu / 16) as u16,
+            ),
+            // Looking around, there's no telling: the clock isn't shared yet.
+            sequence: self.slots.unwrap_or([self.here; SLOTS]),
+            election: self.election,
+            fastest: self.away.map_or(TOP, |_| self.pace.level),
+        };
+        wire::advertise(&own, full, seq, now)
+    }
+
+    /// Choose whom to follow, as Apple's devices do.
+    fn follow(&mut self) {
+        let rank = |e: &Election| (e.metric, e.counter);
+        let own = Election::own(self.addr);
+        let known = self.peers.iter().filter(|(_, p)| p.known());
+        // Nobody who follows us, or it would go in circles.
+        let best = known
+            .filter(|(_, p)| p.election.sync != self.addr && p.election.distance < FAR)
+            .max_by_key(|(mac, p)| {
+                (
+                    rank(&p.election),
+                    std::cmp::Reverse(p.election.distance),
+                    **mac,
+                )
+            })
+            .filter(|(mac, p)| (rank(&p.election), **mac) > (rank(&own), self.addr));
+        match best {
+            Some((mac, p)) => {
+                self.election = Election {
+                    sync: *mac,
+                    distance: p.election.distance + 1,
+                    ..p.election
+                };
+                (self.began, self.count) = p.clock;
+                self.slots = Some(self.meet(p.sequence));
+            }
+            None => {
+                self.election = own;
+                self.slots = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const US: Mac = [2, 0, 0, 0, 0, 1];
+    const PHONE: Mac = [2, 0, 0, 0, 0, 9];
+
+    /// An iPhone as captures show it: a clock of its own, a high metric, and
+    /// AirDrop's channels in a few slots.
+    struct Phone {
+        slots: Sequence,
+        clock: u64,
+    }
+
+    impl Phone {
+        fn at(&self, now: u64) -> (u64, u8) {
+            let t = now + self.clock;
+            (t, self.slots[(t / SLOT) as usize % SLOTS])
+        }
+        fn advert(&self, now: u64) -> Vec<u8> {
+            let (t, channel) = self.at(now);
+            let own = Own {
+                addr: PHONE,
+                name: "iPhone",
+                channel,
+                time: ((64 - t / TU % 64) as u16, (t / TU / 16) as u16),
+                sequence: self.slots,
+                election: Election {
+                    metric: 525,
+                    ..Election::own(PHONE)
+                },
+                fastest: TOP,
+            };
+            wire::advertise(&own, true, 0, now)
+        }
+    }
+
+    /// Slots 0, 2 and 10 on 44 and 8 on 6: an iPhone with nothing to do.
+    fn idle() -> Sequence {
+        std::array::from_fn(|i| match i {
+            0 | 2 | 10 => 44,
+            8 => 6,
+            _ => 0,
+        })
+    }
+
+    /// Ten seconds of the two of them, both sending all the time: how much
+    /// we got, the phone got, we sent while it was away, and the share of the
+    /// time spent away from home.
+    fn run(home: u8, away: Option<u8>, slots: Sequence, clock: u64) -> (usize, usize, usize, f64) {
+        let phone = Phone { slots, clock };
+        let mut node = Node::new(US, "us", home, away, 0);
+        let (mut delivered, mut arrived, mut missed, mut left) = (0, 0, 0, 0);
+        let mut out = Vec::new();
+        let packet = |from, to| Packet {
+            to,
+            from,
+            ip: vec![0x60, 1],
+        };
+        for now in (0..10 * SECOND).step_by(500) {
+            node.here = node.visit(now).0.unwrap_or(home);
+            left += u32::from(node.here != home);
+            let there = phone.at(now).1 == node.here;
+            if there && (now / 500).is_multiple_of(40) {
+                node.heard(now, Some(-40), &phone.advert(now), &mut out);
+            }
+            if there && (now / 500).is_multiple_of(16) {
+                let data = wire::data(&packet(PHONE, US), 0, 0);
+                node.heard(now, None, &data, &mut out);
+            }
+            if node.room() {
+                node.send(now, packet(US, PHONE));
+            }
+            node.poll(now, 2, &mut out);
+            for o in out.drain(..) {
+                match o {
+                    Out::Deliver(_) => delivered += 1,
+                    Out::Data(_) if there => arrived += 1,
+                    Out::Data(_) => missed += 1,
+                    _ => {}
+                }
+            }
+        }
+        (delivered, arrived, missed, f64::from(left) / 20_000.0)
+    }
+
+    #[test]
+    fn data_goes_while_the_other_is_there() {
+        for clock in [0, 5 * SLOT + 7 * TU, 1_234_567_000] {
+            for (home, slots) in [(44, idle()), (6, idle()), (36, [36; SLOTS])] {
+                let (delivered, arrived, missed, left) = run(home, None, slots, clock);
+                assert_eq!(left, 0.0);
+                assert!(
+                    delivered > 30 && arrived > 30,
+                    "{home}: {delivered} {arrived}"
+                );
+                assert!(missed * 50 < arrived, "{home}: {missed} of {arrived}");
+            }
+        }
+        // Never where we are.
+        assert_eq!(run(36, None, idle(), 0), (0, 0, 0, 0.0));
+    }
+
+    #[test]
+    fn those_elsewhere_are_visited() {
+        for shift in 0..16 {
+            let clock = shift * SLOT + 9 * TU;
+            let (delivered, arrived, missed, left) = run(36, Some(44), idle(), clock);
+            assert!(
+                delivered > 30 && arrived > 30,
+                "{shift}: {delivered} {arrived}"
+            );
+            assert!(missed * 50 < arrived, "{shift}: {missed} of {arrived}");
+            assert!(left < 0.3, "{shift}: {left}");
+        }
+        // Even one that's always there leaves the network half the time.
+        assert!(run(36, Some(44), [44; SLOTS], 77).3 <= 0.51);
+    }
+
+    /// What an iPhone announced during a transfer, and after it.
+    #[test]
+    fn one_who_falls_silent_isnt_lost() {
+        let node = Node::new(US, "us", 36, Some(44), 0);
+        let visits = |theirs| {
+            let ours = node.meet(theirs);
+            (0..SLOTS).filter(|i| ours[*i] == 44).collect::<Vec<_>>()
+        };
+        let busy = [
+            44, 44, 149, 44, 44, 44, 149, 149, 6, 44, 44, 44, 44, 44, 149, 149,
+        ];
+        let silent = [6, 0, 149, 0, 0, 0, 0, 0, 6, 0, 44, 0, 0, 0, 0, 0];
+        assert_eq!(visits(busy), [0, 3, 5, 10, 12]);
+        assert_eq!(visits(silent), [10]);
+    }
+
+    #[test]
+    fn nobody_is_anybody_before_they_introduce_themselves() {
+        let mut node = Node::new(US, "us", 44, None, 0);
+        let mut out = Vec::new();
+        let p = Packet {
+            to: US,
+            from: PHONE,
+            ip: vec![0x60],
+        };
+        node.heard(1, None, &wire::data(&p, 0, 0), &mut out);
+        assert!(out.is_empty());
+        let phone = Phone {
+            slots: [44; SLOTS],
+            clock: 0,
+        };
+        // Too far away.
+        node.heard(2, Some(-90), &phone.advert(2), &mut out);
+        assert!(out.is_empty());
+        node.heard(2, Some(-50), &phone.advert(2), &mut out);
+        assert_eq!(out, [Out::Up(PHONE), Out::Deliver(p)]);
+        out.clear();
+        node.poll(9 * SECOND, 1, &mut out);
+        assert!(out.contains(&Out::Down(PHONE)));
+        // Someone filling the air with names.
+        for i in 0..1000u16 {
+            let [a, b] = i.to_be_bytes();
+            let own = Own {
+                addr: [2, 1, 1, 1, a, b],
+                name: "",
+                channel: 44,
+                time: (1, 1),
+                sequence: [44; SLOTS],
+                election: Election::own(US),
+                fastest: TOP,
+            };
+            node.heard(
+                10 * SECOND,
+                None,
+                &wire::advertise(&own, true, 0, 0),
+                &mut out,
+            );
+        }
+        assert!(node.peers.len() <= MAX_PEERS);
+    }
+}

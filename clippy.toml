@@ -1,0 +1,2 @@
+# Tuples of what belongs together are fine here.
+type-complexity-threshold = 400

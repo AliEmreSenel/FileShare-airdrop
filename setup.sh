@@ -1,0 +1,70 @@
+#!/bin/sh
+# What AirDrop needs root for: a service that runs the Wi-Fi link, and a small
+# kernel module for networks on a channel iPhones don't use.
+#
+#   sudo ./setup.sh            set it up for you, or update it
+#   sudo ./setup.sh --remove   take it all away again
+#
+# FileShare runs it when you use "Set up AirDrop", with your user ID.
+set -eu
+
+here=$(dirname "$(readlink -f "$0")")
+units=/etc/systemd/system
+module=fileshare-awdl
+version=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' "$here/linux-module/dkms.conf")
+
+fail() {
+    echo "$1" >&2
+    exit 1
+}
+[ "$(id -u)" = 0 ] || fail "Run it with sudo."
+
+remove_module() {
+    modprobe -r fileshare_awdl 2>/dev/null || true
+    if [ -d "/var/lib/dkms/$module" ]; then
+        dkms remove "$module/$version" --all >/dev/null 2>&1 || true
+    fi
+    rm -rf "/usr/src/$module-${version:?}"
+}
+
+if [ "${1:-}" = --remove ]; then
+    systemctl disable --now fileshare-awdl.socket 2>/dev/null || true
+    systemctl stop 'fileshare-awdl@*' 2>/dev/null || true
+    rm -f "$units/fileshare-awdl.socket" "$units/fileshare-awdl@.service"
+    rm -f /usr/local/bin/fileshare-awdl /etc/modules-load.d/fileshare-awdl.conf
+    systemctl daemon-reload
+    remove_module
+    exit 0
+fi
+
+user=${1:-${SUDO_UID:-}}
+case $user in
+    '' | 0 | *[!0-9]*) fail "Run it with sudo, from the account that uses FileShare." ;;
+esac
+
+systemctl stop fileshare-awdl.socket 'fileshare-awdl@*' 2>/dev/null || true
+install -m755 "$here/fileshare-awdl" /usr/local/bin/fileshare-awdl
+install -m644 "$here/systemd/fileshare-awdl@.service" "$units/"
+sed "s/@USER@/$user/" "$here/systemd/fileshare-awdl.socket" >"$units/fileshare-awdl.socket"
+chmod 644 "$units/fileshare-awdl.socket"
+systemctl daemon-reload
+systemctl enable --now fileshare-awdl.socket
+
+# FileShare shows what follows NOTE.
+if ! command -v dkms >/dev/null; then
+    echo "NOTE: On some Wi-Fi networks this finds no iPhones. Install dkms and your kernel's headers, then set it up again."
+    exit 0
+fi
+# Nothing to build if this kernel has it already.
+if ! diff -rq "$here/linux-module" "/usr/src/$module-$version" >/dev/null 2>&1 ||
+    ! dkms status "$module/$version" -k "$(uname -r)" | grep -q installed; then
+    remove_module
+    cp -r "$here/linux-module" "/usr/src/$module-$version"
+    if ! dkms install "$module/$version" >&2; then
+        echo "NOTE: The kernel module didn't build, so on some Wi-Fi networks this finds no iPhones. Install your kernel's headers, then set it up again."
+        exit 0
+    fi
+fi
+echo fileshare_awdl >/etc/modules-load.d/fileshare-awdl.conf
+modprobe fileshare_awdl ||
+    echo "NOTE: The kernel module didn't load. Restart the computer if its kernel was just updated."

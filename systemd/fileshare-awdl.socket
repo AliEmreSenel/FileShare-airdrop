@@ -1,0 +1,13 @@
+# AirDrop's Wi-Fi link. setup.sh installs this for the user it runs for.
+[Unit]
+Description=FileShare AirDrop radio
+
+[Socket]
+ListenStream=/run/fileshare-awdl.sock
+Accept=yes
+SocketUser=@USER@
+SocketMode=0600
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target
