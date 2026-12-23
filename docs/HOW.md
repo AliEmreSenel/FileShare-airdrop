@@ -38,8 +38,10 @@ has no name, answers nobody and says once a second that it's there. With that
 the card is where Apple's devices spend the most time, all the time.
 
 Many cards are on one channel at a time, so with the access point there the
-computer couldn't join a network. It goes as soon as anyone looks for
-networks, which comes before joining one, and returns some seconds after. Once
+computer couldn't join a network. We're silent while anyone looks for networks,
+which comes before joining one, and then the access point is gone for a moment.
+It isn't taken away sooner: the Realtek driver cuts the search short then, and
+sends nothing any more until the interface is made anew. Once
 the computer has joined, the link starts over beside that connection. With
 Wi-Fi off there is no link.
 

@@ -38,8 +38,9 @@ const MODULE: &str = "/sys/module/fileshare_awdl";
 const BURST: usize = 16;
 /// On a card without a connection, how long to stay away once someone has
 /// looked for networks: joining one may take the card to its channel, and
-/// many are on one at a time only.
-const AFTER_SCAN: u64 = 4_000_000;
+/// many are on one at a time only. Whoever comes later is refused, looks
+/// again, and gets it then.
+const AFTER_SCAN: u64 = 1_500_000;
 /// Looking takes no longer than this, even if nobody says it's over.
 const SCAN: u64 = 20_000_000;
 /// Seconds the station may be down before Wi-Fi counts as off: giving it
@@ -124,6 +125,28 @@ fn find(wifi: &mut Wifi) -> io::Result<Place> {
         ));
     }
     Ok(Place { station, channel })
+}
+
+/// Wait until nobody looks for networks; where to hear of the next time.
+/// Taking the channel in the middle of that would cut it short.
+fn settle(wifi: &mut Wifi, station: &Station, freq: u32) -> io::Result<OwnedFd> {
+    let events = wifi.events(true)?;
+    // Refused if somebody does. Otherwise it's over soon, and then as good.
+    match wifi.look(station.index, freq) {
+        Err(e) if e.raw_os_error() != Some(libc::EBUSY) => return Ok(events),
+        _ => {}
+    }
+    let until = Instant::now() + Duration::from_micros(SCAN);
+    let mut event = vec![0; 16 << 10];
+    while Instant::now() < until {
+        match netlink::read(&events, &mut event) {
+            Ok(n) if scanning(&event[..n], station.phy) == Some(false) => break,
+            Err(e) if would_block(&e) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+    }
+    Ok(events)
 }
 
 /// Whether the interface is, which it is too while it isn't connected.
@@ -229,8 +252,15 @@ fn up() -> io::Result<()> {
     let idle = station.freq.is_none();
     // Raw frames go out through the interface whose address they're from, on
     // its channel, and the card acknowledges what's sent to it.
+    let mut events = None;
     let (via, mac) = if idle {
+        events = Some(settle(&mut wifi, &station, frequency(channel))?);
         let (anchor, mac) = wifi.add_anchor(station.phy, ANCHOR)?;
+        // Nothing but our frames goes there.
+        let _ = std::fs::write(
+            format!("/proc/sys/net/ipv6/conf/{ANCHOR}/disable_ipv6"),
+            "1",
+        );
         let up = links.set_up(anchor, mac, None);
         up.and_then(|()| wifi.anchor(anchor, mac, frequency(channel)))
             .map_err(|e| {
@@ -259,7 +289,10 @@ fn up() -> io::Result<()> {
         away(&mut wifi, station.phy, channel)
     };
     let _plain = away.map(|_| Plain::new(station.phy));
-    let events = wifi.events(idle)?;
+    let events = match events {
+        Some(events) => events,
+        None => wifi.events(false)?,
+    };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -279,6 +312,7 @@ fn up() -> io::Result<()> {
             asked_until: 0,
             home: channel,
             back_at: None,
+            anchored: idle,
             via,
             mac,
             unsent: VecDeque::new(),
@@ -359,6 +393,8 @@ struct Radio {
     home: u8,
     /// Without a connection: when to return to that channel, having left it.
     back_at: Option<u64>,
+    /// And whether the card is kept on it.
+    anchored: bool,
     /// The interface that frames go out through, and its address.
     via: String,
     mac: Mac,
@@ -464,9 +500,12 @@ impl Radio {
         } else if let Some(scanning) = scanning(event, self.station.phy) {
             let away = if scanning { SCAN } else { AFTER_SCAN };
             self.back_at = Some(self.now() + away);
-            if self.node.here != 0 {
-                self.node.here = 0;
+            self.node.here = 0;
+            // Only once it's over: rtw89 would cut it short, and then not
+            // send anything any more.
+            if !scanning && self.anchored {
                 self.wifi.release(index_of(ANCHOR)?)?;
+                self.anchored = false;
             }
         }
         Ok(())
@@ -478,16 +517,18 @@ impl Radio {
         if self.back_at.is_none_or(|at| now < at) {
             return;
         }
-        let anchor = index_of(ANCHOR);
-        let there = anchor.and_then(|a| self.wifi.anchor(a, self.mac, frequency(self.home)));
-        self.back_at = match there {
-            Ok(()) => {
-                self.node.here = self.home;
-                None
+        if !self.anchored {
+            let anchor = index_of(ANCHOR);
+            let there = anchor.and_then(|a| self.wifi.anchor(a, self.mac, frequency(self.home)));
+            if there.is_err() {
+                // The computer is joining a network.
+                self.back_at = Some(now + 1_000_000);
+                return;
             }
-            // The computer is joining a network.
-            Err(_) => Some(now + 1_000_000),
-        };
+            self.anchored = true;
+        }
+        self.node.here = self.home;
+        self.back_at = None;
     }
 
     /// Ask for the visit the next slot needs, in time; when to look again.

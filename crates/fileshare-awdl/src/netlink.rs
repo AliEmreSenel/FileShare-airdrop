@@ -266,6 +266,7 @@ const DTIM_PERIOD: u16 = 13;
 const BEACON_HEAD: u16 = 14;
 const BANDS: u16 = 22;
 const FREQ: u16 = 38;
+const SCAN_FREQS: u16 = 44;
 const SSID: u16 = 52;
 const RTS_THRESHOLD: u16 = 64;
 const DURATION: u16 = 87;
@@ -381,8 +382,12 @@ impl Wifi {
 
     /// Add an interface to the card; its number and address. It lasts as long
     /// as this connection, however the program ends.
-    fn add(&mut self, phy: u32, name: &str, kind: u32) -> io::Result<(u32, Mac)> {
-        let ask = Attrs::default()
+    fn add(&mut self, phy: u32, name: &str, kind: u32, mac: Option<Mac>) -> io::Result<(u32, Mac)> {
+        let ask = match mac {
+            Some(mac) => Attrs::default().with(MAC, &mac),
+            None => Attrs::default(),
+        };
+        let ask = ask
             .num(WIPHY, phy)
             .with(IFNAME, format!("{name}\0").as_bytes())
             .num(IFTYPE, kind)
@@ -395,12 +400,24 @@ impl Wifi {
 
     /// One that hears and sends raw frames, beside others.
     pub fn add_monitor(&mut self, phy: u32, name: &str) -> io::Result<u32> {
-        Ok(self.add(phy, name, MONITOR)?.0)
+        Ok(self.add(phy, name, MONITOR, None)?.0)
     }
 
-    /// One that can keep the card on a channel.
+    /// One that can keep the card on a channel. Its address is made up: with
+    /// the station's, frames could go out as the station's, on no channel.
     pub fn add_anchor(&mut self, phy: u32, name: &str) -> io::Result<(u32, Mac)> {
-        self.add(phy, name, ACCESS_POINT)
+        let mut mac = [0; 6];
+        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut mac)?;
+        mac[0] = mac[0] & 0xfc | 2;
+        self.add(phy, name, ACCESS_POINT, Some(mac))
+    }
+
+    /// Look for networks on one channel, by listening.
+    pub fn look(&mut self, station: u32, freq: u32) -> io::Result<()> {
+        let ask = Attrs::default()
+            .num(IFINDEX, station)
+            .with(SCAN_FREQS, &Attrs::default().num(0, freq).0);
+        self.ask(TRIGGER_SCAN, ACK, ask).map(drop)
     }
 
     /// Keep the card on a channel, as an access point of no network that
