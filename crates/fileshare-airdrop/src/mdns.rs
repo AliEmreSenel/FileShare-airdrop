@@ -3,13 +3,19 @@
 //! doesn't do, as they need repeating: a phone is on our channel only part
 //! of the time.
 
-use socket2::{Domain, Protocol, Socket, Type};
+use fileshare_module::{open, Open, Stream};
 use std::{
     io,
     net::{Ipv6Addr, SocketAddrV6},
+    sync::Arc,
     time::Duration,
 };
-use tokio::{net::UdpSocket, task::JoinHandle, time::sleep};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, WriteHalf},
+    sync::Mutex,
+    task::JoinHandle,
+    time::sleep,
+};
 
 const PORT: u16 = 5353;
 const GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
@@ -63,58 +69,59 @@ fn records(id: &str, at: SocketAddrV6, ttl: u32) -> Vec<u8> {
 /// Published until stopped.
 pub struct Announcement {
     task: JoinHandle<()>,
-    socket: std::sync::Arc<UdpSocket>,
+    group: Group,
     goodbye: Vec<u8>,
-    group: SocketAddrV6,
 }
 
+/// Datagrams to everyone on the link, each after its length.
+type Group = Arc<Mutex<WriteHalf<Stream>>>;
+
 impl Announcement {
-    pub fn new(id: &str, at: SocketAddrV6) -> io::Result<Self> {
-        let scope = at.scope_id();
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        socket.set_only_v6(true)?;
-        socket.set_reuse_address(true)?;
-        socket.set_reuse_port(true)?;
-        socket.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, PORT, 0, 0).into())?;
-        socket.join_multicast_v6(&GROUP, scope)?;
-        socket.set_multicast_if_v6(scope)?;
-        socket.set_multicast_hops_v6(255)?;
-        socket.set_multicast_loop_v6(false)?;
-        socket.set_nonblocking(true)?;
-        let socket = std::sync::Arc::new(UdpSocket::from_std(socket.into())?);
-        let group = SocketAddrV6::new(GROUP, PORT, 0, scope);
-        let (here, message) = (socket.clone(), records(id, at, 120));
+    pub async fn new(id: &str, at: SocketAddrV6) -> io::Result<Self> {
+        let group = Open::Multicast {
+            group: GROUP.into(),
+            port: PORT,
+            interface: at.scope_id(),
+        };
+        let (mut heard, group) = tokio::io::split(open(&group).await?);
+        let group = Arc::new(Mutex::new(group));
+        let (here, message) = (group.clone(), records(id, at, 120));
         let task = tokio::spawn(async move {
-            let mut buf = [0; 9000];
-            loop {
-                burst(&here, &message, group).await;
-                let asked = async {
-                    loop {
-                        match here.recv_from(&mut buf).await {
-                            Ok((n, from)) if asks(&buf[..n]) && on(from, scope) => return,
-                            Ok(_) => {}
-                            Err(_) => sleep(EVERY).await,
-                        }
+            let asked = tokio::sync::Notify::new();
+            let listen = async {
+                let mut buf = vec![0; usize::from(u16::MAX)];
+                while let Ok(len) = heard.read_u16().await {
+                    let said = &mut buf[..usize::from(len)];
+                    if heard.read_exact(said).await.is_err() {
+                        break;
                     }
-                };
-                tokio::select! {
-                    () = asked => {}
-                    () = sleep(EVERY) => {}
+                    if asks(said) {
+                        asked.notify_one();
+                    }
                 }
-            }
+            };
+            let answer = async {
+                loop {
+                    burst(&here, &message).await;
+                    tokio::select! {
+                        () = asked.notified() => {}
+                        () = sleep(EVERY) => {}
+                    }
+                }
+            };
+            tokio::join!(listen, answer);
         });
         Ok(Self {
             task,
-            socket,
-            goodbye: records(id, at, 0),
             group,
+            goodbye: records(id, at, 0),
         })
     }
 
     /// Say goodbye, or phones go on showing us.
     pub async fn stop(self) {
         self.task.abort();
-        burst(&self.socket, &self.goodbye, self.group).await;
+        burst(&self.group, &self.goodbye).await;
     }
 }
 
@@ -124,15 +131,13 @@ impl Drop for Announcement {
     }
 }
 
-async fn burst(socket: &UdpSocket, message: &[u8], to: SocketAddrV6) {
+async fn burst(group: &Group, message: &[u8]) {
+    // In one go, so that nothing cuts it in two.
+    let datagram = [&(message.len() as u16).to_be_bytes(), message].concat();
     for _ in 0..COPIES {
-        let _ = socket.send_to(message, to).await;
+        let _ = group.lock().await.write_all(&datagram).await;
         sleep(APART).await;
     }
-}
-
-fn on(from: std::net::SocketAddr, scope: u32) -> bool {
-    matches!(from, std::net::SocketAddr::V6(a) if a.scope_id() == scope)
 }
 
 /// A question about AirDrop. The answer is all there is to say.

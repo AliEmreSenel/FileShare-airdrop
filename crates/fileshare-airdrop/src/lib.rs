@@ -8,7 +8,6 @@
 
 mod archive;
 pub mod awdl;
-mod ble;
 mod mdns;
 mod messages;
 mod receive;
@@ -17,16 +16,16 @@ mod tls;
 
 use async_trait::async_trait;
 use awdl::{Link, Probe, Radio};
-use fileshare_core::{
+use fileshare_module::core::{
     engine::{Event, TransferSummary},
     manifest::{collect_sources, TransferId},
     store::Status as TransferStatus,
 };
-use fileshare_ipc::{
+use fileshare_module::ipc::{
     ledger::{cancelled, file},
-    plugin::{Act, Action, Person, Plugin, PluginSettings, View},
     Decision, IpcError, Ledger, Result, TransferBridge,
 };
+use fileshare_module::{open, Act, Action, Guest, ModuleSettings, Open, Person, View};
 use mdns::Announcement;
 use std::{
     collections::HashSet,
@@ -34,7 +33,6 @@ use std::{
     io,
     net::{SocketAddr, SocketAddrV6},
     path::PathBuf,
-    process::Stdio,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
@@ -131,8 +129,8 @@ pub struct AirDrop {
     /// Ourselves, for work that outlives a call through `&self`.
     me: Weak<AirDrop>,
     radio: Arc<dyn Radio>,
-    settings: Mutex<PluginSettings>,
-    /// Where the plugin's own settings are.
+    settings: Mutex<ModuleSettings>,
+    /// Where the module's own settings are.
     data: PathBuf,
     ledger: Ledger,
     /// The link while anyone uses it: it goes down with the last user.
@@ -150,7 +148,7 @@ impl AirDrop {
             me: me.clone(),
             radio,
             // FileShare says before anything else.
-            settings: Mutex::new(PluginSettings {
+            settings: Mutex::new(ModuleSettings {
                 name: String::new(),
                 download_dir: PathBuf::new(),
             }),
@@ -257,7 +255,7 @@ impl AirDrop {
         let id: String = at.ip().octets()[10..]
             .iter()
             .fold(String::new(), |s, b| s + &format!("{b:02x}"));
-        receiving.announcement = Some(Announcement::new(&id, at)?);
+        receiving.announcement = Some(Announcement::new(&id, at).await?);
         Ok(receiving)
     }
 
@@ -589,7 +587,8 @@ impl AirDrop {
         });
     }
 
-    /// Run `setup.sh` as root, once the user has given their password.
+    /// Have FileShare run `setup.sh` as root, once the user has given their
+    /// password.
     fn start_setup(self: &Arc<Self>) {
         {
             let mut state = self.state.lock().unwrap();
@@ -600,32 +599,7 @@ impl AirDrop {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            // FileShare runs a plugin in the folder of its package.
-            let script = std::path::absolute("setup.sh").unwrap_or_else(|_| "setup.sh".into());
-            // systemd asks for the password itself. `pkexec` can't from here:
-            // FileShare's service may not gain privileges.
-            let run = tokio::process::Command::new("systemd-run")
-                .args(["--quiet", "--wait", "--pipe", "--collect", "/bin/sh"])
-                .arg(&script)
-                .arg(user())
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output()
-                .await;
-            let by_hand = format!("Run this in a terminal: sudo {}", script.display());
-            let note = match run {
-                // What it couldn't do, if anything.
-                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .find_map(|l| l.strip_prefix("NOTE: ").map(str::to_string)),
-                Ok(out) => {
-                    let said = String::from_utf8_lossy(&out.stderr);
-                    let why = said.trim().lines().last().unwrap_or("it didn't work");
-                    tracing::warn!("setup.sh: {said}");
-                    Some(format!("AirDrop wasn't set up: {why}. {by_hand}"))
-                }
-                Err(_) => Some(by_hand),
-            };
+            let note = set_up().await.unwrap_or_else(|e| Some(e.to_string()));
             *me.probed.lock().await = None;
             let mut state = me.state.lock().unwrap();
             state.setting_up = false;
@@ -635,11 +609,19 @@ impl AirDrop {
     }
 }
 
-/// Who runs this.
-fn user() -> String {
-    use std::os::unix::fs::MetadataExt;
-    let me = std::fs::metadata("/proc/self").map_or(0, |m| m.uid());
-    me.to_string()
+/// What it couldn't do, if anything.
+async fn set_up() -> io::Result<Option<String>> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(open(&Open::Setup).await?).lines();
+    let (mut note, mut last) = (None, String::new());
+    while let Some(line) = lines.next_line().await? {
+        if let Some(n) = line.strip_prefix("NOTE: ") {
+            note = Some(n.to_string());
+        }
+        last = line;
+    }
+    let failed: Option<String> = serde_json::from_str(&last)?;
+    Ok(failed.or(note))
 }
 
 fn random<const N: usize>() -> io::Result<[u8; N]> {
@@ -723,8 +705,8 @@ impl TransferBridge for AirDrop {
 }
 
 #[async_trait]
-impl Plugin for AirDrop {
-    fn configure(&self, settings: PluginSettings) {
+impl Guest for AirDrop {
+    fn configure(&self, settings: ModuleSettings) {
         *self.settings.lock().unwrap() = settings;
     }
 

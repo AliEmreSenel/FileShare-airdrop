@@ -2,6 +2,7 @@
 //! the spot and nobody checks whose they are, only that the other side holds
 //! the key to the one it shows.
 
+use fileshare_module::tls::provider;
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
@@ -10,13 +11,8 @@ use rustls::{
     DigitallySignedStruct, SignatureScheme,
 };
 use std::{io, sync::Arc};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{client, TlsAcceptor, TlsConnector};
-
-fn provider() -> Arc<CryptoProvider> {
-    #[allow(deprecated)]
-    Arc::new(rustls::crypto::ring::default_provider())
-}
 
 pub fn acceptor() -> io::Result<TlsAcceptor> {
     let made = rcgen::generate_simple_self_signed(vec!["FileShare".into()]);
@@ -31,7 +27,9 @@ pub fn acceptor() -> io::Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-pub async fn connect(stream: TcpStream) -> io::Result<client::TlsStream<TcpStream>> {
+pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+) -> io::Result<client::TlsStream<S>> {
     let provider = provider();
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&TLS13, &TLS12])

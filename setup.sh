@@ -20,6 +20,7 @@ fail() {
     exit 1
 }
 [ "$(id -u)" = 0 ] || fail "Run it with sudo."
+link=$here/fileshare-awdl-$(uname -m)
 
 remove_module() {
     modprobe -r fileshare_awdl 2>/dev/null || true
@@ -44,8 +45,10 @@ case $user in
     '' | 0 | *[!0-9]*) fail "Run it with sudo, from the account that uses FileShare." ;;
 esac
 
+[ -f "$link" ] || fail "This package has nothing for this computer's processor ($(uname -m))."
+
 systemctl stop fileshare-awdl.socket 'fileshare-awdl@*' 2>/dev/null || true
-install -m755 "$here/fileshare-awdl" /usr/local/bin/fileshare-awdl
+install -m755 "$link" /usr/local/bin/fileshare-awdl
 install -m644 "$here/systemd/fileshare-awdl@.service" "$units/"
 sed "s/@USER@/$user/" "$here/systemd/fileshare-awdl.socket" >"$units/fileshare-awdl.socket"
 chmod 644 "$units/fileshare-awdl.socket"

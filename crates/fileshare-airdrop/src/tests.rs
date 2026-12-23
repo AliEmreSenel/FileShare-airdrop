@@ -2,7 +2,7 @@
 //! radio, over real TLS connections.
 
 use super::*;
-use crate::ble::Advertising;
+use fileshare_module::Stream;
 use std::{net::Ipv6Addr, path::Path};
 
 struct Loopback {
@@ -21,7 +21,7 @@ impl Radio for Loopback {
     async fn up(&self) -> io::Result<Arc<dyn Link>> {
         Ok(Arc::new(LoopbackLink(self.peers.lock().unwrap().clone())))
     }
-    async fn wake(&self) -> io::Result<Advertising> {
+    async fn wake(&self) -> io::Result<Stream> {
         // BlueZ can be busy all the while.
         std::future::pending().await
     }
@@ -46,7 +46,7 @@ fn computer(name: &str, dir: &Path, probe: Probe) -> (Arc<AirDrop>, Arc<Loopback
     });
     std::fs::create_dir_all(dir).unwrap();
     let airdrop = AirDrop::new(radio.clone(), dir.to_path_buf());
-    airdrop.configure(PluginSettings {
+    airdrop.configure(ModuleSettings {
         name: name.into(),
         download_dir: dir.join("inbox"),
     });

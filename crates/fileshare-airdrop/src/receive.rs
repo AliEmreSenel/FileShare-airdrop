@@ -2,17 +2,17 @@
 //! other, and what it uploads staged next to where it goes.
 
 use crate::{
-    archive::{self, Entry},
+    archive::{Archive, Entry},
     messages::{decode, encode, Answer, Ask, Discovered, MAX_BODY, MODEL},
     AirDrop,
 };
 use bytes::Bytes;
-use fileshare_core::{
+use fileshare_module::core::{
     engine::{unique_path, Event, FileSummary},
     manifest::TransferId,
     store::Status,
 };
-use fileshare_ipc::{
+use fileshare_module::ipc::{
     ledger::{cancelled, file},
     Decision,
 };
@@ -205,7 +205,7 @@ impl AirDrop {
                 let dir = dir.unwrap_or(settings.download_dir);
                 let stop = self.ledger.accepted(id, dir.clone());
                 if items.is_empty() {
-                    let saved = save_links(&dir, &ask.items).await?;
+                    let saved = save_links(&dir, &ask.items)?;
                     self.complete(id, saved);
                 } else {
                     state.lock().unwrap().accepted = Some(Accepted { dir, stop, items });
@@ -241,68 +241,54 @@ impl AirDrop {
             both.ok_or_else(|| io::Error::other("The sender sent files nobody accepted."))?
         };
         let (dir, items) = (accepted.dir, accepted.items);
-        tokio::fs::create_dir_all(&dir).await?;
+        std::fs::create_dir_all(&dir)?;
         // Gone with everything in it unless it all arrives.
         let staging = tempfile::Builder::new()
             .prefix(".airdrop-")
             .tempdir_in(&dir)?;
         let (tx, rx) = mpsc::channel::<Bytes>(8);
-        let me = self.me().map_err(io::Error::other)?;
-        let staged = staging.path().to_path_buf();
-        let unpacking = tokio::task::spawn_blocking(move || {
-            let from = archive::Incoming::new(rx);
-            let mut shown = Instant::now();
-            unpack(from, dvzip, &items, &staged, |done| {
-                me.ledger.progress(id, done, &mut shown, false);
-            })?;
-            Ok::<_, io::Error>(items)
+        let mut shown = Instant::now();
+        let unpacking = unpack(Archive::new(rx, dvzip), &items, staging.path(), |done| {
+            self.ledger.progress(id, done, &mut shown, false);
         });
-        let mut unpacking = std::pin::pin!(unpacking);
         let mut body = request.into_body();
-        let mut tx = Some(tx);
-        let items = loop {
-            tokio::select! {
-                // The archive says where it ends; the request may go on.
-                done = &mut unpacking => break done.map_err(io::Error::other)??,
-                _ = accepted.stop.changed() => {
-                    self.ledger.finish(id, cancelled());
-                    return Err(io::Error::other("stopped"));
-                }
-                part = timeout(IDLE, body.frame()), if tx.is_some() => {
-                    let part = part.map_err(|_| io::Error::other("The sender went silent."))?;
-                    let part = match part {
-                        Some(part) => part.map_err(|_| io::Error::other("The sender stopped before everything arrived"))?,
-                        None => {
-                            tx = None;
-                            continue;
-                        }
-                    };
-                    if let (Ok(data), Some(tx)) = (part.into_data(), &tx) {
-                        tokio::select! {
-                            _ = tx.send(data) => {}
-                            _ = accepted.stop.changed() => {
-                                self.ledger.finish(id, cancelled());
-                                return Err(io::Error::other("stopped"));
-                            }
+        let receiving = async move {
+            loop {
+                let part = timeout(IDLE, body.frame()).await;
+                match part.map_err(|_| "The sender went silent.")? {
+                    Some(Ok(part)) => {
+                        if let Ok(data) = part.into_data() {
+                            let _ = tx.send(data).await;
                         }
                     }
+                    Some(Err(_)) => return Err("The sender stopped before everything arrived"),
+                    None => break,
                 }
             }
+            // The archive says where it ends.
+            drop(tx);
+            std::future::pending::<std::result::Result<(), &str>>().await
         };
-        let moving = tokio::task::spawn_blocking(move || {
-            let mut saved = Vec::new();
-            for (i, item) in items.into_iter().enumerate() {
-                let from = staging.path().join(i.to_string());
-                if !from.exists() {
-                    return Err(io::Error::other(format!("{} never arrived", item.name)));
-                }
-                let to = unique_path(&dir.join(&item.name));
-                std::fs::rename(from, &to)?;
-                saved.push(to);
+        tokio::select! {
+            biased;
+            _ = accepted.stop.changed() => {
+                self.ledger.finish(id, cancelled());
+                return Err(io::Error::other("stopped"));
             }
-            Ok(saved)
-        });
-        self.complete(id, moving.await.map_err(io::Error::other)??);
+            unpacked = unpacking => unpacked?,
+            failed = receiving => failed.map_err(io::Error::other)?,
+        }
+        let mut saved = Vec::new();
+        for (i, item) in items.into_iter().enumerate() {
+            let from = staging.path().join(i.to_string());
+            if !from.exists() {
+                return Err(io::Error::other(format!("{} never arrived", item.name)));
+            }
+            let to = unique_path(&dir.join(&item.name));
+            std::fs::rename(from, &to)?;
+            saved.push(to);
+        }
+        self.complete(id, saved);
         Ok(answer(StatusCode::OK, Vec::new()))
     }
 
@@ -331,9 +317,8 @@ async fn message(request: Request<Incoming>) -> io::Result<Bytes> {
 
 /// Write the archive's entries under `to`, each item under its number.
 /// Nothing that wasn't offered, and nothing outside.
-fn unpack(
-    from: impl io::Read,
-    dvzip: bool,
+async fn unpack(
+    mut archive: Archive,
     items: &[Item],
     to: &Path,
     mut progress: impl FnMut(u64),
@@ -347,17 +332,17 @@ fn unpack(
     let offered: u64 = items.iter().fold(0, |n, i| n.saturating_add(i.size));
     let limit = offered.saturating_mul(2).saturating_add(MARGIN);
     let mut done = 0u64;
-    archive::read(from, dvzip, |entry| {
-        let (name, data) = match entry {
-            Entry::Dir(n) => (n, None),
-            Entry::File(n, data) => (n, Some(data)),
+    while let Some(entry) = archive.next().await? {
+        let (name, folder) = match &entry {
+            Entry::Dir(n) => (n, true),
+            Entry::File(n) => (n, false),
         };
         let path = name
             .strip_prefix("./")
             .unwrap_or(name)
             .trim_end_matches('/');
         if path == "." || path.is_empty() {
-            return Ok(());
+            continue;
         }
         if !safe(path) {
             return Err(refuse());
@@ -365,47 +350,41 @@ fn unpack(
         let place = items.iter().enumerate().find_map(|(i, item)| {
             let at = to.join(i.to_string());
             if path == item.path {
-                return (item.directory == data.is_none()).then_some(at);
+                return (item.directory == folder).then_some(at);
             }
             let inside = path.strip_prefix(&item.path)?.strip_prefix('/')?;
             item.directory.then(|| at.join(inside))
         });
-        let Some(data) = data else {
-            return match place {
-                Some(dir) => std::fs::create_dir_all(dir),
+        if folder {
+            let around = |i: &Item| i.path.starts_with(&format!("{path}/"));
+            match place {
+                Some(dir) => std::fs::create_dir_all(dir)?,
                 // The folder around a file.
-                None if items
-                    .iter()
-                    .any(|i| i.path.starts_with(&format!("{path}/"))) =>
-                {
-                    Ok(())
-                }
-                None => Err(refuse()),
-            };
-        };
+                None if items.iter().any(around) => {}
+                None => return Err(refuse()),
+            }
+            continue;
+        }
         // A Mac's notes about a file next to it.
         if path.rsplit('/').next().is_some_and(|n| n.starts_with("._")) {
-            return Ok(());
+            continue;
         }
         let place = place.ok_or_else(refuse)?;
         std::fs::create_dir_all(place.parent().unwrap_or(to))?;
         let mut out = std::fs::File::create_new(place)?;
-        let mut buf = vec![0; 64 << 10];
-        loop {
-            let n = data.read(&mut buf)?;
-            if n == 0 {
-                return out.sync_all();
-            }
-            done += n as u64;
+        while let Some(data) = archive.data().await? {
+            done += data.len() as u64;
             if done > limit {
                 return Err(io::Error::other(
                     "The sender sent far more than it had offered.",
                 ));
             }
-            io::Write::write_all(&mut out, &buf[..n])?;
+            io::Write::write_all(&mut out, &data)?;
             progress(done);
         }
-    })
+        out.sync_all()?;
+    }
+    Ok(())
 }
 
 fn links(urls: &[String]) -> Vec<FileSummary> {
@@ -455,12 +434,12 @@ fn shortcut(link: &str) -> String {
     }
 }
 
-async fn save_links(dir: &Path, urls: &[String]) -> io::Result<Vec<PathBuf>> {
-    tokio::fs::create_dir_all(dir).await?;
+fn save_links(dir: &Path, urls: &[String]) -> io::Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(dir)?;
     let mut saved = Vec::new();
     for link in urls {
         let path = unique_path(&dir.join(link_name(link)));
-        tokio::fs::write(&path, shortcut(link)).await?;
+        std::fs::write(&path, shortcut(link))?;
         saved.push(path);
     }
     Ok(saved)
@@ -485,8 +464,8 @@ mod tests {
         assert!(!shortcut("file:///etc/passwd").contains("URL="));
     }
 
-    #[test]
-    fn only_what_was_offered_is_written() {
+    #[tokio::test]
+    async fn only_what_was_offered_is_written() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         std::fs::create_dir(&src).unwrap();
@@ -497,35 +476,39 @@ mod tests {
             directory,
             path: path.into(),
         };
-        let mut n = 0;
-        let mut run = |sent: &str, from: &Path, items: &[Item]| {
-            let (tx, mut rx) = mpsc::channel(9);
-            Plan::new(&[(sent.to_string(), from.to_path_buf())])
-                .unwrap()
-                .write(tx);
-            let mut bytes = Vec::new();
-            while let Some(b) = rx.blocking_recv() {
-                bytes.extend(b.unwrap());
+        let n = std::cell::Cell::new(0);
+        let run = async |sent: &str, from: &Path, items: &[Item]| {
+            let (tx, mut framed) = mpsc::channel(9);
+            let plan = Plan::new(&[(sent.to_string(), from.to_path_buf())]);
+            plan.unwrap().write(tx).await;
+            let (tx, rx) = mpsc::channel(9);
+            while let Some(b) = framed.recv().await {
+                tx.send(b.unwrap()).await.unwrap();
             }
-            n += 1;
-            let to = tmp.path().join(n.to_string());
+            drop(tx);
+            n.set(n.get() + 1);
+            let to = tmp.path().join(n.get().to_string());
             std::fs::create_dir(&to).unwrap();
-            unpack(&bytes[..], true, items, &to, |_| {}).map(|()| to)
+            let unpacked = unpack(Archive::new(rx, true), items, &to, |_| {}).await;
+            unpacked.map(|()| to)
         };
         let f = src.join("f");
-        let to = run("f", &f, &[item("f", "f", false)]).unwrap();
+        let to = run("f", &f, &[item("f", "f", false)]).await.unwrap();
         assert_eq!(std::fs::read(to.join("0")).unwrap(), b"data");
         // A folder around the file isn't kept, one that was offered is.
-        let to = run("d/f", &f, &[item("f", "d/f", false)]).unwrap();
+        let to = run("d/f", &f, &[item("f", "d/f", false)]).await.unwrap();
         assert!(to.join("0").is_file());
-        let to = run("d", &src, &[item("d", "d", true)]).unwrap();
+        let to = run("d", &src, &[item("d", "d", true)]).await.unwrap();
         assert!(to.join("0/f").is_file());
-        let to = run("._f", &f, &[item("f", "f", false)]).unwrap();
+        let to = run("._f", &f, &[item("f", "f", false)]).await.unwrap();
         assert_eq!(std::fs::read_dir(to).unwrap().count(), 0);
         for sent in ["g", "../f", "f/f", "/f", "d/../f"] {
-            assert!(run(sent, &f, &[item("f", "f", false)]).is_err(), "{sent}");
+            assert!(
+                run(sent, &f, &[item("f", "f", false)]).await.is_err(),
+                "{sent}"
+            );
         }
-        assert!(run("d/../../f", &f, &[item("d", "d", true)]).is_err());
+        assert!(run("d/../../f", &f, &[item("d", "d", true)]).await.is_err());
         assert!(!safe("a\u{202e}gpj.exe") && safe("Zoë’s: what?.jpg"));
     }
 }

@@ -1,17 +1,21 @@
 #!/bin/sh
-# Build the plugin's package: dist/FileShare-airdrop-linux-<arch>.tar.gz
+# Build the module's package: dist/FileShare-airdrop.tar.gz
+# ARCHS: the processors its Wi-Fi link is built for, or just this computer's.
 set -eu
 cd "$(dirname "$0")"
 
-cargo build --release
-built=${CARGO_TARGET_DIR:-target}/release
-arch=$(uname -m)
+built=${CARGO_TARGET_DIR:-target}
 out=dist/package
 rm -rf "$PWD/dist/package"
 mkdir -p "$out"
-cp "$built/fileshare-airdrop" "$built/fileshare-awdl" "$out/"
-cp -r plugin.json setup.sh systemd linux-module README.md LICENSE "$out/"
-tar -C "$out" --owner=0 --group=0 --sort=name -czf "dist/FileShare-airdrop-linux-$arch.tar.gz" \
+cargo build --release -p fileshare-airdrop --target wasm32-wasip2
+cp "$built/wasm32-wasip2/release/fileshare-airdrop.wasm" "$out/module.wasm"
+for arch in ${ARCHS:-$(uname -m)}; do
+    cargo build --release -p fileshare-awdl --target "$arch-unknown-linux-gnu"
+    cp "$built/$arch-unknown-linux-gnu/release/fileshare-awdl" "$out/fileshare-awdl-$arch"
+done
+cp -r module.json setup.sh systemd linux-module README.md LICENSE "$out/"
+tar -C "$out" --owner=0 --group=0 --sort=name -czf dist/FileShare-airdrop.tar.gz \
     $(ls "$out")
 rm -rf "$PWD/dist/package"
-echo "dist/FileShare-airdrop-linux-$arch.tar.gz"
+echo dist/FileShare-airdrop.tar.gz

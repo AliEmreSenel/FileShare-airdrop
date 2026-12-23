@@ -3,11 +3,11 @@
 //! Photos and videos don't shrink, and this way the length is known before
 //! anything is read.
 
-use bytes::Bytes;
-use flate2::read::{GzDecoder, ZlibDecoder};
+use bytes::{Bytes, BytesMut};
+use flate2::{read::ZlibDecoder, write::GzDecoder};
 use std::{
     fs::File,
-    io::{self, Cursor, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -123,28 +123,26 @@ impl Plan {
         self.len + 4 * self.len.div_ceil(PIECE as u64)
     }
 
-    /// Read the files and send the framed archive. Blocking.
-    pub fn write(self, to: mpsc::Sender<io::Result<Bytes>>) {
-        let result = self.pieces(|piece| {
-            let mut framed = Vec::with_capacity(4 + piece.len());
-            framed.extend((STORED | piece.len() as u32).to_be_bytes());
-            framed.extend(piece);
-            to.blocking_send(Ok(framed.into())).is_ok()
-        });
-        if let Err(e) = result {
-            let _ = to.blocking_send(Err(e));
+    /// Read the files and send the framed archive.
+    pub async fn write(self, to: mpsc::Sender<io::Result<Bytes>>) {
+        if let Err(e) = self.pieces(&to).await {
+            let _ = to.send(Err(e)).await;
         }
     }
 
-    fn pieces(self, mut send: impl FnMut(&[u8]) -> bool) -> io::Result<()> {
+    async fn pieces(self, to: &mpsc::Sender<io::Result<Bytes>>) -> io::Result<()> {
         let mut buf = Vec::with_capacity(PIECE);
+        let framed = |piece: &[u8]| {
+            let len = (STORED | piece.len() as u32).to_be_bytes();
+            Bytes::from([&len, piece].concat())
+        };
         for (header, file) in self.parts {
-            let (file, size): (Box<dyn Read>, u64) = match file {
+            let (file, size): (Box<dyn Read + Send>, u64) = match file {
                 Some((path, size)) => (Box::new(File::open(path)?), size),
                 None => (Box::new(io::empty()), 0),
             };
             let len = header.len() as u64;
-            let mut part = Cursor::new(header).chain(file.take(size));
+            let mut part = io::Cursor::new(header).chain(file.take(size));
             let mut left = len + size;
             while left > 0 {
                 let room = (PIECE - buf.len()) as u64;
@@ -156,7 +154,7 @@ impl Plan {
                 }
                 left -= n;
                 if buf.len() == PIECE {
-                    if !send(&buf) {
+                    if to.send(Ok(framed(&buf))).await.is_err() {
                         return Ok(());
                     }
                     buf.clear();
@@ -164,7 +162,7 @@ impl Plan {
             }
         }
         if !buf.is_empty() {
-            send(&buf);
+            let _ = to.send(Ok(framed(&buf))).await;
         }
         Ok(())
     }
@@ -172,103 +170,144 @@ impl Plan {
 
 // ---- reading ----------------------------------------------------------------
 
-/// Bytes from the network, for blocking code.
-pub struct Incoming {
+/// What's read from the network at a time: compressed, it can be a thousand
+/// times as much.
+const BITE: usize = 16 << 10;
+
+/// An uploaded archive. [`Archive::next`] goes from one thing in it to the
+/// next, [`Archive::data`] reads what's in a file.
+pub struct Archive {
     from: mpsc::Receiver<Bytes>,
-    now: Bytes,
+    /// Arrived, and not looked at yet.
+    raw: Bytes,
+    how: How,
+    /// Unpacked, and not read yet.
+    have: BytesMut,
+    entries: usize,
+    /// Of the file being read, and of the gap after it.
+    left: u64,
+    gap: usize,
 }
 
-impl Incoming {
-    pub fn new(from: mpsc::Receiver<Bytes>) -> Self {
-        let now = Bytes::new();
-        Self { from, now }
-    }
-}
-
-impl Read for Incoming {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        while self.now.is_empty() {
-            match self.from.blocking_recv() {
-                Some(b) => self.now = b,
-                None => return Ok(0),
-            }
-        }
-        let n = buf.len().min(self.now.len());
-        buf[..n].copy_from_slice(&self.now.split_to(n));
-        Ok(n)
-    }
-}
-
-struct DvZip<R> {
-    from: R,
-    piece: Cursor<Vec<u8>>,
-}
-
-impl<R: Read> Read for DvZip<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let n = self.piece.read(buf)?;
-            if n > 0 || buf.is_empty() {
-                return Ok(n);
-            }
-            let mut len = [0; 4];
-            self.from.read_exact(&mut len)?;
-            let len = u32::from_be_bytes(len);
-            let size = (len & !STORED) as usize;
-            if size == 0 || size > MAX_PIECE {
-                return Err(bad("a piece of a strange size"));
-            }
-            let mut raw = Vec::new();
-            self.from.by_ref().take(size as u64).read_to_end(&mut raw)?;
-            if raw.len() < size {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            if len & STORED == 0 {
-                let mut out = Vec::new();
-                let limit = MAX_PIECE as u64 + 1;
-                ZlibDecoder::new(&raw[..])
-                    .take(limit)
-                    .read_to_end(&mut out)?;
-                if out.is_empty() || out.len() > MAX_PIECE {
-                    return Err(bad("a piece of a strange size"));
-                }
-                raw = out;
-            }
-            self.piece = Cursor::new(raw);
-        }
-    }
+enum How {
+    Gzip(GzDecoder<Vec<u8>>),
+    /// The start of a piece.
+    DvZip(BytesMut),
 }
 
 /// One thing in the archive.
-pub enum Entry<'a> {
-    Dir(&'a str),
-    File(&'a str, &'a mut dyn Read),
+#[derive(Debug, PartialEq, Eq)]
+pub enum Entry {
+    Dir(String),
+    File(String),
 }
 
-/// Read an uploaded archive to its end, handing over each entry. Blocking.
-pub fn read(
-    from: impl Read,
-    dvzip: bool,
-    mut each: impl FnMut(Entry) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut from: Box<dyn Read> = if dvzip {
-        let piece = Cursor::default();
-        Box::new(DvZip { from, piece })
-    } else {
-        Box::new(GzDecoder::new(from))
+/// The first DVZip piece in `raw`, if it's all there.
+fn piece(raw: &mut BytesMut) -> io::Result<Option<BytesMut>> {
+    let Some(len) = raw.first_chunk() else {
+        return Ok(None);
     };
-    for _ in 0..MAX_ENTRIES {
-        let mut magic = [0; 6];
-        from.read_exact(&mut magic)?;
+    let len = u32::from_be_bytes(*len);
+    let size = (len & !STORED) as usize;
+    if size == 0 || size > MAX_PIECE {
+        return Err(bad("a piece of a strange size"));
+    }
+    if raw.len() < 4 + size {
+        return Ok(None);
+    }
+    let piece = raw.split_to(4 + size).split_off(4);
+    if len & STORED != 0 {
+        return Ok(Some(piece));
+    }
+    let mut out = Vec::new();
+    let limit = MAX_PIECE as u64 + 1;
+    ZlibDecoder::new(&piece[..])
+        .take(limit)
+        .read_to_end(&mut out)?;
+    if out.is_empty() || out.len() > MAX_PIECE {
+        return Err(bad("a piece of a strange size"));
+    }
+    Ok(Some(out[..].into()))
+}
+
+impl Archive {
+    pub fn new(from: mpsc::Receiver<Bytes>, dvzip: bool) -> Self {
+        Self {
+            from,
+            raw: Bytes::new(),
+            how: match dvzip {
+                true => How::DvZip(BytesMut::new()),
+                false => How::Gzip(GzDecoder::new(Vec::new())),
+            },
+            have: BytesMut::new(),
+            entries: 0,
+            left: 0,
+            gap: 0,
+        }
+    }
+
+    /// Unpack more, or fail if there's nothing more.
+    async fn more(&mut self) -> io::Result<()> {
+        loop {
+            let new = match &mut self.how {
+                How::DvZip(start) => piece(start)?.unwrap_or_default(),
+                How::Gzip(gz) => BytesMut::from(&std::mem::take(gz.get_mut())[..]),
+            };
+            if !new.is_empty() {
+                self.have.unsplit(new);
+                return Ok(());
+            }
+            while self.raw.is_empty() {
+                let next = self.from.recv().await;
+                self.raw = next.ok_or(io::ErrorKind::UnexpectedEof)?;
+            }
+            let bite = self.raw.split_to(BITE.min(self.raw.len()));
+            match &mut self.how {
+                How::DvZip(start) => start.extend_from_slice(&bite),
+                How::Gzip(gz) => {
+                    gz.write_all(&bite)?;
+                    gz.flush()?;
+                }
+            }
+        }
+    }
+
+    async fn exactly(&mut self, n: usize) -> io::Result<BytesMut> {
+        while self.have.len() < n {
+            self.more().await?;
+        }
+        Ok(self.have.split_to(n))
+    }
+
+    /// More of the file that was last returned, until its end.
+    pub async fn data(&mut self) -> io::Result<Option<Bytes>> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        if self.have.is_empty() {
+            self.more().await?;
+        }
+        let n = self.left.min(self.have.len() as u64);
+        self.left -= n;
+        Ok(Some(self.have.split_to(n as usize).freeze()))
+    }
+
+    pub async fn next(&mut self) -> io::Result<Option<Entry>> {
+        while self.data().await?.is_some() {}
+        self.exactly(self.gap).await?;
+        self.entries += 1;
+        if self.entries > MAX_ENTRIES {
+            return Err(bad("too many files"));
+        }
         // Mode, name length and size are where they are in each format, and
         // so is how names and data are padded.
-        let (header, radix, mode, name, size, pad) = match &magic {
+        let magic = self.exactly(6).await?;
+        let (header, radix, mode, name, size, pad) = match &magic[..] {
             b"070707" => (70, 8, 12..18, 53..59, 59..70, 1),
             b"070701" => (104, 16, 8..16, 88..96, 48..56, 4),
             _ => return Err(bad("not a cpio")),
         };
-        let mut h = vec![0; header];
-        from.read_exact(&mut h)?;
+        let h = self.exactly(header).await?;
         let number = |r: std::ops::Range<usize>| {
             let digits = std::str::from_utf8(&h[r]).ok();
             digits
@@ -279,58 +318,54 @@ pub fn read(
         if name_len == 0 || name_len > 4096 {
             return Err(bad("a name of a strange length"));
         }
-        let mut name = vec![0; name_len as usize];
-        from.read_exact(&mut name)?;
-        let skip = |from: &mut dyn Read, len: u64| {
-            let gap = (pad - len % pad) % pad;
-            io::copy(&mut from.take(gap), &mut io::sink()).map(drop)
-        };
-        skip(&mut from, 6 + header as u64 + name_len)?;
-        name.pop();
-        let name = String::from_utf8(name).map_err(|_| bad("a name that isn't text"))?;
+        let gap = |len: u64| (pad - len % pad) as usize % pad as usize;
+        let mut name = self.exactly(name_len as usize).await?;
+        name.truncate(name.len() - 1);
+        self.exactly(gap(6 + header as u64 + name_len)).await?;
+        let name = String::from_utf8(name.into()).map_err(|_| bad("a name that isn't text"))?;
         if name == "TRAILER!!!" {
-            return Ok(());
+            return Ok(None);
         }
-        let mut data = from.by_ref().take(size);
+        (self.left, self.gap) = (size, gap(size));
         match mode & 0o170_000 {
-            0o040_000 => each(Entry::Dir(&name))?,
-            0o100_000 => each(Entry::File(&name, &mut data))?,
-            _ => return Err(bad("something that is neither a file nor a folder")),
+            0o040_000 => Ok(Some(Entry::Dir(name))),
+            0o100_000 => Ok(Some(Entry::File(name))),
+            _ => Err(bad("something that is neither a file nor a folder")),
         }
-        // Whatever wasn't wanted; the archive may also have ended early.
-        io::copy(&mut data, &mut io::sink())?;
-        if data.limit() > 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        skip(&mut from, size)?;
     }
-    Err(bad("too many files"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use flate2::{write::GzEncoder, write::ZlibEncoder, Compression};
-    use std::io::Write;
 
-    fn list(bytes: &[u8], dvzip: bool) -> io::Result<Vec<(String, Option<Vec<u8>>)>> {
+    async fn list(bytes: &[u8], dvzip: bool) -> io::Result<Vec<(String, Option<Vec<u8>>)>> {
+        // In odd pieces, as the network has it.
+        let (tx, rx) = mpsc::channel(bytes.len() / 999 + 1);
+        for part in bytes.chunks(999) {
+            tx.try_send(part.to_vec().into()).unwrap();
+        }
+        drop(tx);
+        let mut archive = Archive::new(rx, dvzip);
         let mut out = Vec::new();
-        read(bytes, dvzip, |e| {
+        while let Some(e) = archive.next().await? {
             out.push(match e {
-                Entry::Dir(n) => (n.into(), None),
-                Entry::File(n, data) => {
+                Entry::Dir(n) => (n, None),
+                Entry::File(n) => {
                     let mut v = Vec::new();
-                    data.read_to_end(&mut v)?;
-                    (n.into(), Some(v))
+                    while let Some(data) = archive.data().await? {
+                        v.extend(data);
+                    }
+                    (n, Some(v))
                 }
             });
-            Ok(())
-        })?;
+        }
         Ok(out)
     }
 
-    #[test]
-    fn archives_arrive_as_they_were_sent() {
+    #[tokio::test]
+    async fn archives_arrive_as_they_were_sent() {
         let tmp = tempfile::tempdir().unwrap();
         let big: Vec<u8> = (0..200_000u32).map(|i| (i ^ (i >> 5)) as u8).collect();
         std::fs::create_dir(tmp.path().join("d")).unwrap();
@@ -341,9 +376,9 @@ mod tests {
         let plan = Plan::new(&items).unwrap();
         let (len, content) = (plan.framed_len(), plan.content());
         let (tx, mut rx) = mpsc::channel(100);
-        plan.write(tx);
+        plan.write(tx).await;
         let mut framed = Vec::new();
-        while let Some(b) = rx.blocking_recv() {
+        while let Some(b) = rx.recv().await {
             framed.extend(b.unwrap());
         }
         assert_eq!((framed.len() as u64, content), (len, 200_000));
@@ -353,10 +388,10 @@ mod tests {
             ("./d/big".into(), Some(big)),
             ("./empty".into(), Some(vec![])),
         ];
-        assert_eq!(list(&framed, true).unwrap(), want);
+        assert_eq!(list(&framed, true).await.unwrap(), want);
         // Cut short anywhere, it fails.
         for at in [3, 90, 70_000, framed.len() - 1] {
-            assert!(list(&framed[..at], true).is_err());
+            assert!(list(&framed[..at], true).await.is_err());
         }
 
         // The other forms Apple's devices send: compressed pieces, gzip.
@@ -372,14 +407,14 @@ mod tests {
             zipped.extend((z.len() as u32).to_be_bytes());
             zipped.extend(z);
         }
-        assert_eq!(list(&zipped, true).unwrap(), want);
+        assert_eq!(list(&zipped, true).await.unwrap(), want);
         let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
         gz.write_all(&plain).unwrap();
-        assert_eq!(list(&gz.finish().unwrap(), false).unwrap(), want);
+        assert_eq!(list(&gz.finish().unwrap(), false).await.unwrap(), want);
     }
 
-    #[test]
-    fn links_and_padded_newc() {
+    #[tokio::test]
+    async fn links_and_padded_newc() {
         let entry = |mode: u32, name: &str, data: &[u8]| {
             let mut e = format!(
                 "070701{:08x}{mode:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{name}\0",
@@ -403,10 +438,10 @@ mod tests {
             end.clone(),
         ]);
         assert_eq!(
-            list(&fine, false).unwrap()[0].1.as_deref(),
+            list(&fine, false).await.unwrap()[0].1.as_deref(),
             Some(&b"hello"[..])
         );
         let link = gz(&[entry(0o120_777, "./abc", b"/etc/passwd"), end]);
-        assert!(list(&link, false).is_err());
+        assert!(list(&link, false).await.is_err());
     }
 }

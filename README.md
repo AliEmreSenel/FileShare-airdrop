@@ -1,6 +1,6 @@
 # AirDrop for FileShare
 
-A [FileShare](https://github.com/AliEmreSenel/FileShare) plugin for Linux that
+A [FileShare](https://github.com/AliEmreSenel/FileShare) module for Linux that
 sends files to iPhones, iPads and Macs nearby, and receives from them, over
 AirDrop. The computer's Wi-Fi stays connected, and the Apple device can be on
 any Wi-Fi network or none.
@@ -12,14 +12,14 @@ may stop working with any update of theirs.
 
 ## Install
 
-In FileShare's settings, under *Plugins*, add `AliEmreSenel/FileShare-airdrop`.
+In FileShare's settings, under *Modules*, add `AliEmreSenel/FileShare-airdrop`.
 Or:
 
 ```sh
-fsh plugin install AliEmreSenel/FileShare-airdrop
+fsh module install AliEmreSenel/FileShare-airdrop
 ```
 
-Then use *Set up AirDrop* (`fsh plugin use airdrop setup`), once. It asks for
+Then use *Set up AirDrop* (`fsh module use airdrop setup`), once. It asks for
 your password: the Wi-Fi link needs a small service that may send raw Wi-Fi
 frames, and a kernel module for [some networks](#the-kernel-module). See
 [`setup.sh`](setup.sh) for all it does.
@@ -27,7 +27,7 @@ frames, and a kernel module for [some networks](#the-kernel-module). See
 ## Use
 
 - **Send**: *Look for Apple devices*, then pick one, as with any device in
-  FileShare. On the command line: `fsh plugin use airdrop look`, then
+  FileShare. On the command line: `fsh module use airdrop look`, then
   `fsh send FILE --to "airdrop://NAME"`.
 - **Receive**: *Receive for 10 minutes*, or always (a switch in the settings).
   Then share from the iPhone and pick this computer. You're asked before
@@ -59,20 +59,23 @@ devices that come to your network's channel are found.
 ## Remove
 
 ```sh
-sudo ~/.local/share/fileshare/plugins/airdrop/setup.sh --remove
-fsh plugin remove airdrop
+sudo ~/.local/share/fileshare/modules/airdrop/setup.sh --remove
+fsh module remove airdrop
 ```
 
 ## Build
 
+The module is WebAssembly, the Wi-Fi link an ordinary program. This needs
+Rust's `wasm32-wasip2` target and clang.
+
 ```sh
 ./package.sh
-fsh plugin install dist/FileShare-airdrop-linux-x86_64.tar.gz
+fsh module install dist/FileShare-airdrop.tar.gz
 ```
 
 | | |
 | --- | --- |
-| `crates/fileshare-airdrop` | The plugin: waking devices over Bluetooth, finding them, AirDrop's requests |
+| `crates/fileshare-airdrop` | The module FileShare runs: waking devices over Bluetooth, finding them, AirDrop's requests |
 | `crates/fileshare-awdl` | The Wi-Fi link, a service of its own because it needs privileges |
 | `linux-module` | The kernel module |
 | `tests/vm` | Both on simulated Wi-Fi cards in a virtual machine: `tests/vm/run.sh` |

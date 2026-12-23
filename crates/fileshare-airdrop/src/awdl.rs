@@ -3,8 +3,8 @@
 //! FileShare doesn't have and shouldn't: a service that systemd starts for each
 //! connection to its socket, and that stops when the connection closes.
 
-use crate::ble::{self, Advertising};
 use async_trait::async_trait;
+use fileshare_module::{open, Open, Stream};
 use serde::Deserialize;
 use std::{
     io,
@@ -14,13 +14,11 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    net::UnixStream,
     sync::watch,
     task::JoinHandle,
     time::timeout,
 };
 
-const SOCKET: &str = "/run/fileshare-awdl.sock";
 /// Where Apple's devices take files.
 const APPLE_PORT: u16 = 8770;
 /// Where we do; firewalls have to let it in on `awdl0`.
@@ -50,7 +48,7 @@ pub trait Radio: Send + Sync + 'static {
     async fn up(&self) -> io::Result<Arc<dyn Link>>;
     /// Make Apple devices nearby turn AirDrop on, until dropped: they listen
     /// for it over Bluetooth LE only.
-    async fn wake(&self) -> io::Result<Advertising>;
+    async fn wake(&self) -> io::Result<Stream>;
 }
 
 pub trait Link: Send + Sync + 'static {
@@ -71,20 +69,10 @@ enum Said {
     Failed(String),
 }
 
-type Talk = Lines<BufReader<UnixStream>>;
+type Talk = Lines<BufReader<Stream>>;
 
 async fn ask(what: &str) -> io::Result<(Talk, Said)> {
-    let mut stream = UnixStream::connect(SOCKET)
-        .await
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-                io::Error::other("AirDrop isn't set up on this computer yet.")
-            }
-            io::ErrorKind::PermissionDenied => {
-                io::Error::other("This account may not use FileShare's radio service.")
-            }
-            _ => e,
-        })?;
+    let mut stream = open(&Open::Service).await?;
     stream.write_all(format!("{what}\n").as_bytes()).await?;
     let mut lines = BufReader::new(stream).lines();
     let said = timeout(Duration::from_secs(10), next(&mut lines)).await;
@@ -144,13 +132,18 @@ impl Radio for Service {
         }))
     }
 
-    async fn wake(&self) -> io::Result<Advertising> {
+    async fn wake(&self) -> io::Result<Stream> {
         // AirDrop, 18 bytes, version 3, and none of the hashes by which
         // someone's contacts would know them.
         let tag: [u8; 3] = crate::random()?;
         let mut data = vec![0x05, 0x12, 0x40, tag[0], tag[1], tag[2], 0, 0, 0, 0, 3];
         data.resize(20, 0);
-        ble::advertise(APPLE, data, 100).await
+        open(&Open::Advertise {
+            company: APPLE,
+            data,
+            interval_ms: 100,
+        })
+        .await
     }
 }
 

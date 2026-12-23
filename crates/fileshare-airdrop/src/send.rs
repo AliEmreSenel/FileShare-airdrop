@@ -9,6 +9,7 @@ use crate::{
     tls,
 };
 use bytes::Bytes;
+use fileshare_module::{blocking, open, Open};
 use http_body_util::{BodyExt, Either, Full, Limited};
 use hyper::{
     body::{Body, Frame, Incoming, SizeHint},
@@ -17,7 +18,6 @@ use hyper::{
     Request, Response, StatusCode,
 };
 use hyper_util::rt::TokioIo;
-use socket2::SockRef;
 use std::{
     io,
     net::SocketAddrV6,
@@ -27,7 +27,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpSocket,
     sync::{mpsc, watch},
     task::JoinSet,
     time::timeout,
@@ -53,15 +52,16 @@ fn late(what: &'static str) -> impl Fn(tokio::time::error::Elapsed) -> io::Error
 
 /// The Realtek driver has the card reserve the channel before each frame of more
 /// than 1024 bytes. While it visits another channel that takes forever.
-const SEGMENT: u32 = 900;
+const SEGMENT: u16 = 900;
 
 async fn connect(to: SocketAddrV6) -> io::Result<Connection> {
     let connecting = async {
-        let socket = TcpSocket::new_v6()?;
-        SockRef::from(&socket).set_tcp_mss(SEGMENT)?;
-        let stream = socket.connect(to.into()).await?;
-        stream.set_nodelay(true)?;
-        let tls = tls::connect(stream).await?;
+        let there = Open::Connect {
+            host: format!("{}%{}", to.ip(), to.scope_id()),
+            port: to.port(),
+            segment: Some(SEGMENT),
+        };
+        let tls = tls::connect(open(&there).await?).await?;
         let mut http = Builder::new();
         http.title_case_headers(true);
         http.handshake(TokioIo::new(tls))
@@ -119,7 +119,7 @@ pub async fn send(
     items: Vec<(String, PathBuf)>,
     mut progress: impl FnMut(u64),
 ) -> io::Result<bool> {
-    let planned = tokio::task::spawn_blocking(move || {
+    let planned = blocking(move || {
         let mut files = Vec::new();
         for item in &items {
             let directory = item.1.is_dir();
@@ -134,7 +134,7 @@ pub async fn send(
         }
         Ok::<_, io::Error>((files, Plan::new(&items)?))
     });
-    let (files, plan) = planned.await.map_err(io::Error::other)??;
+    let (files, plan) = planned.await??;
     let r: [u8; 16] = crate::random()?;
     let hex = r.map(|b| format!("{b:02X}")).concat();
     // A version 4 UUID.
@@ -184,7 +184,7 @@ pub async fn send(
         total,
         sent,
     };
-    tokio::task::spawn_blocking(move || plan.write(tx));
+    tokio::spawn(plan.write(tx));
     let request = post("/Upload", "application/x-dvzip")
         .header("TransferID", id)
         .header("TotalBytes", "0")
