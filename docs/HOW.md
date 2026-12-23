@@ -30,6 +30,20 @@ interface, with the same address, so that the card acknowledges what is sent
 to us. The connection stays up, and the devices on the link appear on an
 interface of their own, `awdl0`.
 
+### Without a network
+
+A card that isn't connected is on no channel, and Linux sends raw frames only
+for an interface that has one. So we add an access point on channel 44: it
+has no name, answers nobody and says once a second that it's there. With that
+the card is where Apple's devices spend the most time, all the time.
+
+Many cards are on one channel at a time, so with the access point there the
+computer couldn't join a network. It goes as soon as anyone looks for
+networks, which comes before joining one, and returns some seconds after. Once
+the computer has joined, the link starts over beside that connection.
+
+### Beside a network
+
 The card stays on its network's channel, and devices visit that when it is
 one they use: 6, 44 or 149, or their own network's. Otherwise we go to them.
 The driver is asked to *remain on channel* 44 or 149, whichever is nearer to the
@@ -77,7 +91,8 @@ A raw frame may only be sent from the address of
 an interface that is up: with any other, the Realtek driver of Linux 7.3
 crashes the kernel. `fileshare-awdl` checks before each frame. An interface can
 go away right after that, so the kernel module checks again where it can't, and
-drops the frame.
+drops the frame. Without a network the address is that of our own access point,
+which nobody else touches.
 
 None of this is tried on a real computer first: `tests/vm/run.sh` runs the link
 and the module on simulated cards in a virtual machine.

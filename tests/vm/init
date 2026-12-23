@@ -1,13 +1,12 @@
 #!/bin/busybox sh
-# Runs in the virtual machine: simulated Wi-Fi cards of one channel each.
-# a (wlan0) and b (wlan1, in a namespace) run the link; the others are the
-# networks they're on, on channels 36 and 44.
+# Runs in the virtual machine: three simulated Wi-Fi cards of one channel each.
+# a (wlan0) and b (wlan1, in a namespace) run the link; wlan2 is somebody else.
 PATH=/bin
 for a in $(/bin/busybox --list); do [ -e /bin/$a ] || /bin/busybox ln -s busybox /bin/$a; done
 mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev; mount -t tmpfs t /run
 mkdir -p /run/netns /tmp
 for m in rfkill libarc4 cfg80211 mac80211 tun; do insmod /mod/$m.ko; done
-insmod /mod/mac80211_hwsim.ko radios=4 channels=1
+insmod /mod/mac80211_hwsim.ko radios=3 channels=1
 insmod /mod/fileshare_awdl.ko
 iw reg set US; sleep 1
 ip link set lo up; ip netns add b
@@ -36,31 +35,33 @@ data() { # KB
     killall nc sleep 2>/dev/null; return $r
 }
 
-network() { # interface, name, more, prefix
-    printf 'ctrl_interface=/run/%s\nnetwork={\nssid="%s"\nkey_mgmt=NONE\n%s\n}\n' $1 $2 "$3" >/tmp/$1.conf
-    $4 wpa_supplicant -B -i $1 -c /tmp/$1.conf >/dev/null
-}
-joined() { soon "$2 iw dev $1 link | grep -q Connected" || soon "$2 iw dev $1 link | grep -q Connected"; }
-network wlan2 net36 "mode=2
-frequency=5180"
-network wlan3 net44 "mode=2
-frequency=5220"
-network wlan0 net36 scan_freq=5180
-network wlan1 net44 scan_freq=5220 "$b"
-joined wlan0; ok "a is on a network on channel 36" $?
-joined wlan1 "$b"; ok "b is on one on channel 44" $?
+ip link set wlan0 up; $b ip link set wlan1 up
 up a; up b "$b"
-meets; ok "they meet" $?
+meets; ok "two that aren't connected meet" $?
 to=$(sed -n 's/.*"address":"\([^"]*\)".*/\1/p' /tmp/b.out | head -1)
 pings; ok "packets arrive" $?
-data 1000; ok "1 MB arrives whole" $?
-iw dev wlan0 link | grep -q Connected; ok "a is still on its network" $?
-killall wpa_supplicant; soon "grep -q changed /tmp/a.out"; ok "without that, the link ends" $?
+data 4000; ok "4 MB arrive whole" $?
+iw dev wlan0 scan freq 5180 5220 >/dev/null; ok "someone can look for networks" $?
+sleep 0.5; [ "$(iw dev | grep -c 'channel 44')" = 0 ]; ok "the channel is left for them to join one" $?
+sleep 4.5; pings; ok "and returned to" $?
+ip link set wlan0 down; ip link set wlan0 address 02:11:22:33:44:55; ip link set wlan0 up
+pings; ok "the station's address may change" $?
+
+conf='ctrl_interface=/run/wpa\nnetwork={\nssid="net"\nkey_mgmt=NONE\n'
+printf "$conf"'mode=2\nfrequency=5180\n}\n' >/tmp/ap.conf
+printf "$conf"'scan_freq=5180\n}\n' >/tmp/station.conf
+wpa_supplicant -B -i wlan2 -c /tmp/ap.conf >/dev/null
+wpa_supplicant -B -i wlan0 -c /tmp/station.conf >/dev/null
+soon 'soon "iw dev wlan0 link | grep -q Connected"'; ok "the computer joins a network on channel 36" $?
+soon "grep -q changed /tmp/a.out"; ok "the link ends then" $?
+exec 7>&-; up a; meets; ok "and works beside the network" $?
+pings; ok "packets arrive" $?
+data 400; ok "400 KB arrive whole" $?
 exec 7>&-; exec 8>&-; sleep 1
 [ "$(ip -br link | grep -c 'fsawdl\|awdl0')" = 0 ]; ok "nothing is left" $?
 
 # mac80211 has nobody to send a frame as when only monitors are up.
-ip link set wlan0 down
+killall wpa_supplicant; sleep 0.5; ip link set wlan0 down
 $b iw dev wlan1 interface add ears type monitor; $b ip link set wlan1 down
 $b ip link set ears up; $b iw dev ears set freq 5220
 iw dev wlan0 interface add fsawdl0 type monitor; ip link set fsawdl0 up; iw dev fsawdl0 set freq 5220

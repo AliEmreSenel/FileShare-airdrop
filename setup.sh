@@ -1,6 +1,7 @@
 #!/bin/sh
-# What AirDrop needs root for: a service that runs the Wi-Fi link, and a small
-# kernel module for networks on a channel iPhones don't use.
+# What AirDrop needs root for: a service that runs the Wi-Fi link, a rule that
+# keeps NetworkManager off its interfaces, and a small kernel module for
+# networks on a channel iPhones don't use.
 #
 #   sudo ./setup.sh            set it up for you, or update it
 #   sudo ./setup.sh --remove   take it all away again
@@ -10,6 +11,7 @@ set -eu
 
 here=$(dirname "$(readlink -f "$0")")
 units=/etc/systemd/system
+rules=/etc/udev/rules.d/80-fileshare-awdl.rules
 module=fileshare-awdl
 version=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' "$here/linux-module/dkms.conf")
 
@@ -31,7 +33,7 @@ if [ "${1:-}" = --remove ]; then
     systemctl disable --now fileshare-awdl.socket 2>/dev/null || true
     systemctl stop 'fileshare-awdl@*' 2>/dev/null || true
     rm -f "$units/fileshare-awdl.socket" "$units/fileshare-awdl@.service"
-    rm -f /usr/local/bin/fileshare-awdl /etc/modules-load.d/fileshare-awdl.conf
+    rm -f "$rules" /usr/local/bin/fileshare-awdl /etc/modules-load.d/fileshare-awdl.conf
     systemctl daemon-reload
     remove_module
     exit 0
@@ -47,6 +49,8 @@ install -m755 "$here/fileshare-awdl" /usr/local/bin/fileshare-awdl
 install -m644 "$here/systemd/fileshare-awdl@.service" "$units/"
 sed "s/@USER@/$user/" "$here/systemd/fileshare-awdl.socket" >"$units/fileshare-awdl.socket"
 chmod 644 "$units/fileshare-awdl.socket"
+install -m644 "$here/systemd/80-fileshare-awdl.rules" "$rules"
+udevadm control --reload
 systemctl daemon-reload
 systemctl enable --now fileshare-awdl.socket
 

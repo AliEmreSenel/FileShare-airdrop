@@ -249,6 +249,11 @@ const GET_WIPHY: u8 = 1;
 const SET_WIPHY: u8 = 2;
 const GET_INTERFACE: u8 = 5;
 const NEW_INTERFACE: u8 = 7;
+const START_AP: u8 = 15;
+const STOP_AP: u8 = 16;
+const TRIGGER_SCAN: u8 = 33;
+const NEW_SCAN_RESULTS: u8 = 34;
+const SCAN_ABORTED: u8 = 35;
 const REMAIN_ON_CHANNEL: u8 = 55;
 const CANCEL_REMAIN_ON_CHANNEL: u8 = 56;
 const WIPHY: u16 = 1;
@@ -256,10 +261,15 @@ const IFINDEX: u16 = 3;
 const IFNAME: u16 = 4;
 const IFTYPE: u16 = 5;
 const MAC: u16 = 6;
+const BEACON_INTERVAL: u16 = 12;
+const DTIM_PERIOD: u16 = 13;
+const BEACON_HEAD: u16 = 14;
 const BANDS: u16 = 22;
 const FREQ: u16 = 38;
+const SSID: u16 = 52;
 const RTS_THRESHOLD: u16 = 64;
 const DURATION: u16 = 87;
+const HIDDEN_SSID: u16 = 126;
 const SPLIT_DUMP: u16 = 174;
 const SOCKET_OWNER: u16 = 204;
 const BAND_FREQS: u16 = 1;
@@ -268,6 +278,7 @@ const FREQ_DISABLED: u16 = 2;
 const FREQ_LISTEN_ONLY: u16 = 3;
 const FREQ_RADAR: u16 = 5;
 const STATION: u32 = 2;
+const ACCESS_POINT: u32 = 3;
 const MONITOR: u32 = 6;
 
 /// The computer's Wi-Fi connection.
@@ -285,7 +296,9 @@ pub struct Wifi {
     link: Netlink,
     family: u16,
     /// Where visits to other channels are announced.
-    group: u32,
+    visits: u32,
+    /// Where it's said that someone looks for networks.
+    scans: u32,
 }
 
 impl Wifi {
@@ -296,16 +309,20 @@ impl Wifi {
         let about = about.first().and_then(|m| m.get(4..)).unwrap_or(&[]);
         let id = attr(about, CTRL_FAMILY_ID).and_then(|v| v.try_into().ok());
         let groups = attr(about, CTRL_GROUPS).unwrap_or(&[]);
-        let group = attrs(groups).find(|(_, g)| attr(g, CTRL_GROUP_NAME) == Some(b"mlme\0"));
-        let group = group.and_then(|(_, g)| num(g, CTRL_GROUP_ID));
-        let (Some(id), Some(group)) = (id, group) else {
+        let group = |name: &[u8]| {
+            let mut all = attrs(groups).map(|(_, g)| g);
+            let group = all.find(|g| attr(g, CTRL_GROUP_NAME) == Some(name))?;
+            num(group, CTRL_GROUP_ID)
+        };
+        let (Some(id), Some(visits), Some(scans)) = (id, group(b"mlme\0"), group(b"scan\0")) else {
             return Err(io::Error::other("this kernel has no Wi-Fi"));
         };
         let family = u16::from_ne_bytes(id);
         Ok(Self {
             link,
             family,
-            group,
+            visits,
+            scans,
         })
     }
 
@@ -362,17 +379,57 @@ impl Wifi {
         self.ask(SET_WIPHY, ACK, ask).map(drop)
     }
 
-    /// Add an interface that hears and sends raw frames beside the station.
-    /// It lasts as long as this connection, however the program ends.
-    pub fn add_monitor(&mut self, phy: u32, name: &str) -> io::Result<u32> {
+    /// Add an interface to the card; its number and address. It lasts as long
+    /// as this connection, however the program ends.
+    fn add(&mut self, phy: u32, name: &str, kind: u32) -> io::Result<(u32, Mac)> {
         let ask = Attrs::default()
             .num(WIPHY, phy)
             .with(IFNAME, format!("{name}\0").as_bytes())
-            .num(IFTYPE, MONITOR)
+            .num(IFTYPE, kind)
             .with(SOCKET_OWNER, &[]);
         let made = self.ask(NEW_INTERFACE, ACK, ask)?;
-        let index = made.iter().find_map(|m| num(m, IFINDEX));
-        index.ok_or_else(|| io::Error::other("the new interface has no number"))
+        let read = |m: &Vec<u8>| Some((num(m, IFINDEX)?, attr(m, MAC)?.try_into().ok()?));
+        let made = made.iter().find_map(read);
+        made.ok_or_else(|| io::Error::other("the new interface has no number"))
+    }
+
+    /// One that hears and sends raw frames, beside others.
+    pub fn add_monitor(&mut self, phy: u32, name: &str) -> io::Result<u32> {
+        Ok(self.add(phy, name, MONITOR)?.0)
+    }
+
+    /// One that can keep the card on a channel.
+    pub fn add_anchor(&mut self, phy: u32, name: &str) -> io::Result<(u32, Mac)> {
+        self.add(phy, name, ACCESS_POINT)
+    }
+
+    /// Keep the card on a channel, as an access point of no network that
+    /// anyone would list or could join.
+    pub fn anchor(&mut self, index: u32, mac: Mac, freq: u32) -> io::Result<()> {
+        // To everyone, from us, at no time yet, once in 1000 TU, nothing.
+        let mut beacon = vec![0x80, 0, 0, 0];
+        beacon.extend([0xff; 6]);
+        beacon.extend([mac, mac].concat());
+        beacon.extend([0; 2 + 8]);
+        beacon.extend(1000u16.to_le_bytes());
+        beacon.extend([0; 2]);
+        // No name, and 6 to 54 Mbit/s.
+        beacon.extend([0, 0]);
+        beacon.extend([1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c]);
+        let ask = Attrs::default()
+            .num(IFINDEX, index)
+            .num(FREQ, freq)
+            .num(BEACON_INTERVAL, 1000)
+            .num(DTIM_PERIOD, 1)
+            .num(HIDDEN_SSID, 1)
+            .with(SSID, b"FileShare")
+            .with(BEACON_HEAD, &beacon);
+        self.ask(START_AP, ACK, ask).map(drop)
+    }
+
+    pub fn release(&mut self, index: u32) -> io::Result<()> {
+        let ask = Attrs::default().num(IFINDEX, index);
+        self.ask(STOP_AP, ACK, ask).map(drop)
     }
 
     /// Visit a channel. The card keeps its connection, and the access point
@@ -385,8 +442,10 @@ impl Wifi {
         self.ask(REMAIN_ON_CHANNEL, ACK, ask).map(drop)
     }
 
-    /// A socket that hears when visits begin and end.
-    pub fn visits(&self) -> io::Result<OwnedFd> {
+    /// A socket that hears when visits begin and end, or when someone starts
+    /// and stops looking for networks.
+    pub fn events(&self, scans: bool) -> io::Result<OwnedFd> {
+        let group = if scans { self.scans } else { self.visits };
         let kind = libc::SOCK_RAW | libc::SOCK_NONBLOCK;
         let fd = socket(libc::AF_NETLINK, kind, libc::NETLINK_GENERIC)?;
         // Without an address of its own it's passed over.
@@ -403,7 +462,7 @@ impl Wifi {
                 fd.as_raw_fd(),
                 libc::SOL_NETLINK,
                 libc::NETLINK_ADD_MEMBERSHIP,
-                (&raw const self.group).cast(),
+                (&raw const group).cast(),
                 4,
             )
         })?;
@@ -420,6 +479,21 @@ pub fn visiting(b: &[u8], station: u32) -> Option<Option<u32>> {
             _ if num(m, IFINDEX) != Some(station) => None,
             REMAIN_ON_CHANNEL => Some(num(m, FREQ)),
             CANCEL_REMAIN_ON_CHANNEL => Some(None),
+            _ => None,
+        }
+    });
+    about.last()
+}
+
+/// Whether it said that someone looks for networks with card `phy`, or no
+/// longer does.
+pub fn scanning(b: &[u8], phy: u32) -> Option<bool> {
+    let about = messages(b).filter_map(|(_, _, m)| {
+        let (head, m) = m.split_at_checked(4)?;
+        match head[0] {
+            _ if num(m, WIPHY) != Some(phy) => None,
+            TRIGGER_SCAN => Some(true),
+            NEW_SCAN_RESULTS | SCAN_ABORTED => Some(false),
             _ => None,
         }
     });

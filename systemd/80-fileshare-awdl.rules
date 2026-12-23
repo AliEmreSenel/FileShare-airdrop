@@ -1,0 +1,2 @@
+# AirDrop's interfaces are not for NetworkManager to connect.
+SUBSYSTEM=="net", KERNEL=="fsawdl*", ENV{NM_UNMANAGED}="1"

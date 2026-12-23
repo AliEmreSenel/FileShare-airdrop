@@ -1,5 +1,5 @@
 //! AWDL on Linux: a monitor interface beside the computer's Wi-Fi
-//! connection, and `awdl0`, a network interface like any other, whose
+//! connection, or on a card without one, and `awdl0`, a network interface like any other, whose
 //! packets travel through it.
 //!
 //! Whoever starts this talks to it over standard input and output, a line
@@ -7,7 +7,7 @@
 //! nothing remains; the kernel sees to that even if the program is killed.
 
 use crate::{
-    netlink::{self, check, visiting, Links, Station, Wifi},
+    netlink::{self, check, scanning, visiting, Links, Station, Wifi},
     node::{Node, Out, SOCIAL},
     wire::{self, link_local, Mac, Packet},
 };
@@ -23,6 +23,7 @@ use tokio::{io::unix::AsyncFd, sync::oneshot, time::sleep_until};
 
 const TAP: &str = "awdl0";
 const MONITOR: &str = "fsawdl0";
+const ANCHOR: &str = "fsawdl1";
 const TAP_MTU: u32 = 1450;
 /// Rates in Mbit/s that anyone in the room hears.
 const ADVERT_RATE: u8 = 12;
@@ -35,6 +36,13 @@ const LEAD: u64 = 10_000;
 const MODULE: &str = "/sys/module/fileshare_awdl";
 /// Frames handed to the card at once: it sends them in time.
 const BURST: usize = 16;
+/// On a card without a connection, how long to stay away once someone has
+/// looked for networks: joining one may take the card to its channel, and
+/// many are on one at a time only.
+const AFTER_SCAN: u64 = 4_000_000;
+/// Looking takes no longer than this, even if nobody says it's over.
+const SCAN: u64 = 20_000_000;
+
 fn say(what: serde_json::Value) {
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "{what}").and_then(|()| out.flush());
@@ -95,9 +103,17 @@ struct Place {
 fn find(wifi: &mut Wifi) -> io::Result<Place> {
     let station = wifi.station()?;
     let station = station.ok_or_else(|| io::Error::other("AirDrop needs a Wi-Fi card."))?;
-    let freq = station.freq.ok_or_else(|| {
-        io::Error::other("Connect to a Wi-Fi network first: AirDrop runs beside it.")
-    })?;
+    let Some(freq) = station.freq else {
+        if switched_off(&station.name) {
+            return Err(io::Error::other("Turn on Wi-Fi: AirDrop uses its card."));
+        }
+        // The first is where devices spend the most time.
+        let may = |c: &u8| wifi.may_send(station.phy, frequency(*c)).unwrap_or(false);
+        let channel = SOCIAL.into_iter().find(may).ok_or_else(|| {
+            io::Error::other("Connect to a Wi-Fi network first: without one, this card may not send where AirDrop is.")
+        })?;
+        return Ok(Place { station, channel });
+    };
     let channel = channel(freq);
     if channel == 0 || !wifi.may_send(station.phy, freq)? {
         return Err(io::Error::other(
@@ -105,6 +121,16 @@ fn find(wifi: &mut Wifi) -> io::Result<Place> {
         ));
     }
     Ok(Place { station, channel })
+}
+
+/// Whether Wi-Fi is off, by a key or in software.
+fn switched_off(station: &str) -> bool {
+    let card = std::fs::read_dir(format!("/sys/class/net/{station}/phy80211"));
+    let mut switches = card.into_iter().flatten().flatten();
+    switches.any(|s| {
+        let off = |kind| std::fs::read(s.path().join(kind)).is_ok_and(|v| v.starts_with(b"1"));
+        off("soft") || off("hard")
+    })
 }
 
 fn probe() -> serde_json::Value {
@@ -117,7 +143,7 @@ fn probe() -> serde_json::Value {
         Ok(Place { station, channel }) => json!({
             "station": name,
             "channel": channel,
-            "visits": away(&mut wifi, station.phy, channel).is_some(),
+            "visits": station.freq.is_some() && away(&mut wifi, station.phy, channel).is_some(),
         }),
         Err(e) => json!({ "station": name, "problem": e.to_string() }),
     }
@@ -187,22 +213,40 @@ fn up() -> io::Result<()> {
     let Place { station, channel } = find(&mut wifi)?;
     let tap = tap()?;
     let mut links = Links::new()?;
+    let idle = station.freq.is_none();
+    // Raw frames go out through the interface whose address they're from, on
+    // its channel, and the card acknowledges what's sent to it.
+    let (via, mac) = if idle {
+        let (anchor, mac) = wifi.add_anchor(station.phy, ANCHOR)?;
+        let up = links.set_up(anchor, mac, None);
+        up.and_then(|()| wifi.anchor(anchor, mac, frequency(channel)))
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "Connect to a Wi-Fi network first: this card can't do AirDrop without one ({e})."
+                ))
+            })?;
+        (ANCHOR.to_string(), mac)
+    } else {
+        (station.name.clone(), station.mac)
+    };
     let monitor = wifi.add_monitor(station.phy, MONITOR)?;
-    // The station's own address: the card then acknowledges what's sent to
-    // it, and sends on the station's channel.
-    links.set_up(monitor, station.mac, None)?;
+    links.set_up(monitor, mac, None)?;
     let air = air(monitor)?;
     let index = index_of(TAP)?;
     // No address but ours.
     let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{TAP}/addr_gen_mode"), "1");
-    links.set_up(index, station.mac, Some(TAP_MTU))?;
-    let address = link_local(station.mac);
+    links.set_up(index, mac, Some(TAP_MTU))?;
+    let address = link_local(mac);
     links.add_address(index, address)?;
     let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
 
-    let away = away(&mut wifi, station.phy, channel);
+    let away = if idle {
+        None
+    } else {
+        away(&mut wifi, station.phy, channel)
+    };
     let _plain = away.map(|_| Plain::new(station.phy));
-    let visits = wifi.visits()?;
+    let events = wifi.events(idle)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -214,13 +258,16 @@ fn up() -> io::Result<()> {
         });
         let radio = Radio {
             epoch: Instant::now(),
-            node: Node::new(station.mac, name.trim(), channel, away, 0),
+            node: Node::new(mac, name.trim(), channel, away, 0),
             air: watch(air)?,
             tap: watch(tap)?,
-            visits: watch(visits)?,
+            events: watch(events)?,
             visitor: visitor(station.index)?,
             asked_until: 0,
             home: channel,
+            back_at: None,
+            via,
+            mac,
             unsent: VecDeque::new(),
             links,
             index,
@@ -292,11 +339,16 @@ struct Radio {
     node: Node,
     air: AsyncFd<OwnedFd>,
     tap: AsyncFd<OwnedFd>,
-    visits: AsyncFd<OwnedFd>,
+    events: AsyncFd<OwnedFd>,
     visitor: mpsc::Sender<(u32, u32)>,
     /// Slots up to here have had their visit, if any.
     asked_until: u64,
     home: u8,
+    /// Without a connection: when to return to that channel, having left it.
+    back_at: Option<u64>,
+    /// The interface that frames go out through, and its address.
+    via: String,
+    mac: Mac,
     /// The card had no room for these yet.
     unsent: VecDeque<Vec<u8>>,
     links: Links,
@@ -366,22 +418,59 @@ impl Radio {
                         self.node.send(now, p);
                     }
                 }
-                n = next(&self.visits, &mut event) => {
-                    match visiting(&event[..n?], self.station.index) {
-                        Some(Some(freq)) => self.node.here = channel(freq),
-                        Some(None) => self.node.here = self.home,
-                        None => {}
-                    }
-                }
+                n = next(&self.events, &mut event) => self.happened(&event[..n?])?,
                 () = sleep_until(wake.into()) => {}
                 _ = second.tick() => {
                     let now = self.wifi.station()?;
-                    if now.as_ref() != Some(&self.station) {
+                    let same = match (&now, self.station.freq) {
+                        // Without a connection its address comes and goes.
+                        (Some(now), None) => now.freq.is_none() && now.phy == self.station.phy,
+                        _ => now.as_ref() == Some(&self.station),
+                    };
+                    if !same {
                         return Err(changed());
                     }
                 }
             }
+            self.come_back();
         }
+    }
+
+    /// The radio is elsewhere now, or somebody else wants it.
+    fn happened(&mut self, event: &[u8]) -> io::Result<()> {
+        if self.station.freq.is_some() {
+            match visiting(event, self.station.index) {
+                Some(Some(freq)) => self.node.here = channel(freq),
+                Some(None) => self.node.here = self.home,
+                None => {}
+            }
+        } else if let Some(scanning) = scanning(event, self.station.phy) {
+            let away = if scanning { SCAN } else { AFTER_SCAN };
+            self.back_at = Some(self.now() + away);
+            if self.node.here != 0 {
+                self.node.here = 0;
+                self.wifi.release(index_of(ANCHOR)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Return to the channel when it's time.
+    fn come_back(&mut self) {
+        let now = self.now();
+        if self.back_at.is_none_or(|at| now < at) {
+            return;
+        }
+        let anchor = index_of(ANCHOR);
+        let there = anchor.and_then(|a| self.wifi.anchor(a, self.mac, frequency(self.home)));
+        self.back_at = match there {
+            Ok(()) => {
+                self.node.here = self.home;
+                None
+            }
+            // The computer is joining a network.
+            Err(_) => Some(now + 1_000_000),
+        };
     }
 
     /// Ask for the visit the next slot needs, in time; when to look again.
@@ -404,7 +493,7 @@ impl Radio {
     /// crash. Reconnecting can change the address, but takes much longer than
     /// what's between the check and the write.
     fn transmit(&self, frame: &[u8]) -> io::Result<()> {
-        if !netlink::is_up_as(self.air.get_ref(), &self.station.name, self.station.mac)? {
+        if !netlink::is_up_as(self.air.get_ref(), &self.via, self.mac)? {
             return Err(changed());
         }
         match netlink::write(self.air.get_ref(), frame) {

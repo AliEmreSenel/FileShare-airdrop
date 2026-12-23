@@ -43,7 +43,7 @@ device says.
 - Linux with systemd and BlueZ, and a Bluetooth adapter that's on.
 - A Wi-Fi card whose driver uses mac80211 and has monitor mode: most Intel,
   Realtek, MediaTek and Atheros ones. Tried with a Realtek RTL8852AE.
-- That card connected to a Wi-Fi network.
+- The card may be connected to a Wi-Fi network or not, but Wi-Fi has to be on.
 
 A firewall has to let in 8771/tcp and 5353/udp on the interface `awdl0`.
 

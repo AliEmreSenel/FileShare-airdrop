@@ -8,7 +8,8 @@
 //! The radio belongs to the computer's Wi-Fi connection. Others are met in
 //! the slots they spend on its channel: AWDL's own are 6, 44 and 149, and a
 //! device adds its own network's. To meet the others too, the radio visits one
-//! of AWDL's own, if it can, never for two slots in a row.
+//! of AWDL's own, if it can, never for two slots in a row. Without a
+//! connection it's on one of them all the time.
 
 use crate::pace::{Pace, TOP};
 use crate::wire::{self, Advert, Election, Heard, Mac, Own, Packet, Sequence, SLOTS, TU};
@@ -69,11 +70,11 @@ impl Peer {
 pub struct Node {
     addr: Mac,
     name: String,
-    /// The channel of the computer's Wi-Fi connection.
+    /// The channel of the computer's Wi-Fi connection, or ours without any.
     home: u8,
     /// The one other channel the radio visits.
     away: Option<u8>,
-    /// Where the radio is.
+    /// Where the radio is; 0 when it's elsewhere.
     pub here: u8,
     /// When the slot of quarter `count` began.
     began: i64,
