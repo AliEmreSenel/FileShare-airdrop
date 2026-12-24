@@ -33,6 +33,10 @@ const SEARCH_ONE_IN: u64 = 4;
 const STALE: u64 = 2 * SECOND;
 /// Weaker than this is too far away for AirDrop (dBm).
 const FAINT: i8 = -75;
+/// Mbit/s for data, and from this near on (dBm).
+const DATA_RATE: u8 = 24;
+const CLOSE: i8 = -55;
+const CLOSE_RATE: u8 = 54;
 const MAX_PEERS: usize = 256;
 const QUEUE: usize = 128;
 const FAR: u32 = 10;
@@ -43,7 +47,8 @@ const RETRY: u8 = 0x08;
 pub enum Out {
     /// Broadcast what we say about ourselves.
     Advertise(Vec<u8>),
-    Data(Vec<u8>),
+    /// At so many Mbit/s.
+    Data(Vec<u8>, u8),
     /// Have the card confirm what this one sends, many frames at once, and
     /// then say so.
     Expect(Mac, Vec<u8>),
@@ -56,6 +61,8 @@ pub enum Out {
 
 struct Peer {
     heard: u64,
+    /// So close that a faster rate arrives as well.
+    close: bool,
     /// Its clock: when a slot began, and which.
     clock: (i64, u16),
     election: Election,
@@ -97,7 +104,7 @@ pub struct Node {
     /// reach them yet.
     early: VecDeque<(u64, Packet)>,
     /// How fast others may send.
-    pace: Pace,
+    pub pace: Pace,
     seq: u16,
     data_count: u16,
     next_advert: u64,
@@ -121,7 +128,7 @@ impl Node {
             peers: BTreeMap::new(),
             waiting: VecDeque::new(),
             early: VecDeque::new(),
-            pace: Pace::new(),
+            pace: Pace::new(None),
             seq: 0,
             data_count: 0,
             next_advert: now,
@@ -188,7 +195,7 @@ impl Node {
         match wire::parse(frame) {
             Some(Heard::Advert(from, a)) if from != self.addr && !wire::multicast(from) => {
                 if signal.is_none_or(|s| s >= FAINT) {
-                    self.introduced(now, from, a, out);
+                    self.introduced(now, signal, from, a, out);
                 }
             }
             Some(Heard::Data(from, mut packets, order)) if from != self.addr => {
@@ -198,10 +205,10 @@ impl Node {
                     self.pace.heard(frame[1] & RETRY != 0);
                 }
                 packets.retain(|p| p.to == us || wire::multicast(p.to));
-                let peer = self.peers.get_mut(&from).map(|p| {
+                let mut peer = self.peers.get_mut(&from);
+                if let Some(p) = &mut peer {
                     p.heard = now;
-                    p
-                });
+                }
                 let mut deliver = |p| out.push(Out::Deliver(p));
                 match peer.filter(|p| p.known()) {
                     Some(peer) => {
@@ -230,7 +237,14 @@ impl Node {
         }
     }
 
-    fn introduced(&mut self, now: u64, from: Mac, a: Advert, out: &mut Vec<Out>) {
+    fn introduced(
+        &mut self,
+        now: u64,
+        signal: Option<i8>,
+        from: Mac,
+        a: Advert,
+        out: &mut Vec<Out>,
+    ) {
         if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&from) {
             // Made-up peers can't keep a real one out.
             let oldest = self.peers.iter().min_by_key(|(_, p)| p.heard);
@@ -239,6 +253,7 @@ impl Node {
         }
         let peer = self.peers.entry(from).or_insert_with(|| Peer {
             heard: now,
+            close: false,
             clock: (now as i64, 0),
             election: Election::own(from),
             sequence: [0; SLOTS],
@@ -248,6 +263,7 @@ impl Node {
         });
         let before = peer.known();
         peer.heard = now;
+        peer.close = signal.is_some_and(|s| s >= CLOSE);
         peer.full |= a.full;
         peer.versioned |= a.versioned;
         peer.election = a.election.unwrap_or(peer.election);
@@ -313,7 +329,7 @@ impl Node {
     pub fn poll(&mut self, now: u64, room: usize, out: &mut Vec<Out>) -> u64 {
         if now >= self.next_second {
             self.next_second = now + SECOND;
-            self.pace.second(now);
+            self.pace.second();
             let gone = self.peers.iter().filter(|(_, p)| now - p.heard > SILENT);
             for mac in gone.map(|(m, _)| *m).collect::<Vec<_>>() {
                 self.forget(mac, out);
@@ -348,7 +364,10 @@ impl Node {
                 let (_, p) = self.waiting.remove(i).expect("it's there");
                 let (seq, count) = (self.seq(), self.data_count);
                 self.data_count = count.wrapping_add(1);
-                out.push(Out::Data(wire::data(&p, seq, count)));
+                // On a visit there's no time to repeat anything.
+                let fast = self.expects && self.peers.get(&p.to).is_some_and(|p| p.close);
+                let rate = if fast { CLOSE_RATE } else { DATA_RATE };
+                out.push(Out::Data(wire::data(&p, seq, count), rate));
                 sent += 1;
             } else {
                 i += 1;
@@ -512,8 +531,8 @@ mod tests {
             for o in out.drain(..) {
                 match o {
                     Out::Deliver(_) => delivered += 1,
-                    Out::Data(_) if there => arrived += 1,
-                    Out::Data(_) => missed += 1,
+                    Out::Data(..) if there => arrived += 1,
+                    Out::Data(..) => missed += 1,
                     _ => {}
                 }
             }
@@ -623,6 +642,24 @@ mod tests {
         assert_eq!(heard(&mut node, 14), [0u8; 0]);
         assert_eq!(heard(&mut node, 13), [13, 14]);
         assert_eq!(heard(&mut node, 13), [0u8; 0]);
+        for (signal, rate) in [(-70, 24), (-40, 54)] {
+            node.heard(5, Some(signal), &phone.advert(5), &mut Vec::new());
+            let packet = Packet {
+                to: PHONE,
+                from: US,
+                ip: vec![0x60],
+            };
+            node.send(5, packet);
+            let mut out = Vec::new();
+            (5..SLOT)
+                .step_by(1000)
+                .for_each(|t| _ = node.poll(t, 1, &mut out));
+            let sent = out.iter().find_map(|o| match o {
+                Out::Data(_, rate) => Some(*rate),
+                _ => None,
+            });
+            assert_eq!(sent, Some(rate));
+        }
         let stop = node.expect_nobody();
         assert_eq!(stop[0][24..], [3, 2, 0, 0, 1, 0]);
         assert_eq!(heard(&mut node, 20), [20]);

@@ -1,6 +1,6 @@
-//! AWDL on Linux: a monitor interface beside the computer's Wi-Fi
-//! connection, or on a card without one, and `awdl0`, a network interface like any other, whose
-//! packets travel through it.
+//! AWDL on Linux: a monitor interface beside the computer's Wi-Fi connection,
+//! or on a card without one, and `awdl0`, a network interface like any other,
+//! whose packets travel through it.
 //!
 //! Whoever starts this talks to it over standard input and output, a line
 //! at a time: `probe`, or `up`, which lasts until the input closes. Then
@@ -9,6 +9,7 @@
 use crate::{
     netlink::{self, check, scanning, visiting, Links, Scan, Station, Wifi},
     node::{Node, Out, SOCIAL},
+    pace::Pace,
     wire::{self, link_local, Mac, Packet},
 };
 use serde_json::json;
@@ -16,6 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, BufRead, Read, Write},
     os::fd::{AsRawFd, OwnedFd},
+    path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -25,9 +27,8 @@ const TAP: &str = "awdl0";
 const MONITOR: &str = "fsawdl0";
 const ANCHOR: &str = "fsawdl1";
 const TAP_MTU: u32 = 1450;
-/// Rates in Mbit/s that anyone in the room hears.
+/// In Mbit/s, which anyone in the room hears.
 const ADVERT_RATE: u8 = 12;
-const DATA_RATE: u8 = 24;
 /// A visit takes up to this long to begin. Others send what they have waiting
 /// at the very start of a slot: whoever is late misses it.
 const LEAD: u64 = 10_000;
@@ -51,6 +52,9 @@ const LOOK_EVERY: u64 = 60_000_000;
 const BUSY: u64 = 3_000_000;
 /// ...but no longer than this altogether.
 const LOOK_AT_LATEST: u64 = 300_000_000;
+/// What the pace found out is kept here for the next connection, until the
+/// computer restarts.
+const KEPT: &str = "RUNTIME_DIRECTORY";
 /// Seconds the station may be down before Wi-Fi counts as off: giving it
 /// another address takes it down for a moment.
 const DOWN: u32 = 3;
@@ -311,11 +315,17 @@ fn up() -> io::Result<()> {
             let _ = closed.send(());
         });
         let mut node = Node::new(mac, name.trim(), channel, away, 0);
+        // A visit is something else than a stay.
+        let mode = if away.is_some() { "visit" } else { "home" };
+        let kept = std::env::var_os(KEPT).map(|dir| Path::new(&dir).join(mode));
+        let known = kept.as_ref().and_then(|f| std::fs::read(f).ok());
+        node.pace = Pace::new(known.and_then(|k| k.first().copied()));
         // It takes an access point.
         node.expects = idle;
         let radio = Radio {
             epoch: Instant::now(),
             node,
+            kept,
             air: watch(air)?,
             tap: watch(tap)?,
             events: watch(events)?,
@@ -399,6 +409,7 @@ fn visitor(station: u32) -> io::Result<mpsc::Sender<(u32, u32)>> {
 struct Radio {
     epoch: Instant,
     node: Node,
+    kept: Option<PathBuf>,
     air: AsyncFd<OwnedFd>,
     tap: AsyncFd<OwnedFd>,
     events: AsyncFd<OwnedFd>,
@@ -465,6 +476,7 @@ impl Radio {
         let mut event = vec![0; 16 << 10];
         let mut second = tokio::time::interval(Duration::from_secs(1));
         let mut down = 0;
+        let mut known = self.node.pace.known;
         loop {
             let now = self.now();
             let room = if self.unsent.is_empty() { BURST } else { 0 };
@@ -497,6 +509,10 @@ impl Radio {
                 n = next(&self.events, &mut event) => self.happened(&event[..n?])?,
                 () = sleep_until(wake.into()) => {}
                 _ = second.tick() => {
+                    if let Some(kept) = self.kept.as_ref().filter(|_| known != self.node.pace.known) {
+                        known = self.node.pace.known;
+                        let _ = std::fs::write(kept, known.as_slice());
+                    }
                     let now = self.wifi.station()?;
                     let same = match (&now, self.station.freq) {
                         // Without a connection its address comes and goes.
@@ -630,7 +646,7 @@ impl Radio {
                     Err(e) if !would_block(&e) => return Err(e),
                     _ => {}
                 },
-                Out::Data(f) => self.unsent.push_back(wire::with_radiotap(&f, DATA_RATE)),
+                Out::Data(f, rate) => self.unsent.push_back(wire::with_radiotap(&f, rate)),
                 Out::Expect(mac, answer) => {
                     if let Err(e) = self.expect(mac) {
                         eprintln!("the card can't expect many frames at once: {e}");

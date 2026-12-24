@@ -190,7 +190,7 @@ pub struct Archive {
 }
 
 enum How {
-    Gzip(GzDecoder<Vec<u8>>),
+    Gzip(Box<GzDecoder<Vec<u8>>>),
     /// The start of a piece.
     DvZip(BytesMut),
 }
@@ -237,7 +237,7 @@ impl Archive {
             raw: Bytes::new(),
             how: match dvzip {
                 true => How::DvZip(BytesMut::new()),
-                false => How::Gzip(GzDecoder::new(Vec::new())),
+                false => How::Gzip(Box::new(GzDecoder::new(Vec::new()))),
             },
             have: BytesMut::new(),
             entries: 0,

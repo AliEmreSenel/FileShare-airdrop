@@ -8,6 +8,8 @@ ExecStart=/usr/local/bin/fileshare-awdl
 StandardInput=socket
 StandardOutput=socket
 StandardError=journal
+RuntimeDirectory=fileshare-awdl
+RuntimeDirectoryPreserve=yes
 
 # Raw Wi-Fi frames and network interfaces, and nothing else.
 DynamicUser=yes

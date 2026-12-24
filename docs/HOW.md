@@ -75,7 +75,9 @@ computer's traffic meanwhile. What made that work:
   nearby leaves room for the slowest modulations only, and an iPhone told that
   we can do more may send nothing else. So we announce one antenna, 20 MHz and
   the slowest modulation, then one more at a time for as long as nearly
-  everything arrives at the first attempt (`pace.rs`).
+  everything arrives at the first attempt (`pace.rs`). A step too far silences
+  the iPhone for four to nine seconds, so the next connection knows of it, and
+  tries again only after a minute of files.
 * The Realtek driver clears the channel (RTS/CTS) before any frame longer than
   64 µs, some 120 bytes, and nobody answers that during a visit. It stops when
   a size is set for it (`iw phy ... set rts`), so while the link is up one is.
@@ -98,7 +100,9 @@ computer's traffic meanwhile. What made that work:
 With an RTL8852AE on channel 36, its access point a hand's breadth away and the
 iPhone on another network, files arrived at 150 KB/s and left at 300 KB/s: the
 visits take at most half of the time, and that card had to stay with the slowest
-modulation.
+modulation. Without a network it stays with the slowest one too, but all of the
+time: some 330 KB/s each way at once. There our own frames leave at 54 Mbit/s
+instead of 24 once the iPhone is close (-55 dBm).
 
 ## One rule for safety
 
