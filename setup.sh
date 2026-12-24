@@ -6,7 +6,8 @@
 #   sudo ./setup.sh            set it up for you, or update it
 #   sudo ./setup.sh --remove   take it all away again
 #
-# FileShare runs it when you use "Set up AirDrop", with your user ID.
+# FileShare runs it with your user ID when you set up AirDrop's helper there,
+# and with --remove when you remove the helper or AirDrop.
 set -eu
 
 here=$(dirname "$(readlink -f "$0")")

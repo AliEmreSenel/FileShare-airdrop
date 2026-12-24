@@ -8,5 +8,9 @@
   "homepage": "https://github.com/AliEmreSenel/FileShare-airdrop",
   "capabilities": ["send", "receive", "retry"],
   "needs": ["local-network", "bluetooth", "administrator"],
-  "service": { "setup": "setup.sh", "socket": "/run/fileshare-awdl.sock" }
+  "service": {
+    "says": "Talks to Apple devices over your Wi-Fi card while it stays connected. It adds a service that runs when AirDrop is used, a rule that keeps NetworkManager off its interfaces and, if dkms is installed, a small kernel module for networks on channels Apple devices don't use.",
+    "setup": "setup.sh",
+    "socket": "/run/fileshare-awdl.sock"
+  }
 }

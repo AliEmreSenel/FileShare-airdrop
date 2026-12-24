@@ -49,6 +49,7 @@ fn computer(name: &str, dir: &Path, probe: Probe) -> (Arc<AirDrop>, Arc<Loopback
     airdrop.configure(ModuleSettings {
         name: name.into(),
         download_dir: dir.join("inbox"),
+        ..ModuleSettings::default()
     });
     (airdrop, radio)
 }
@@ -257,8 +258,17 @@ async fn it_says_what_stands_in_the_way() {
     let view = bob.view().await;
     assert_eq!(view.problem.as_deref(), Some("Connect to Wi-Fi first."));
     // Nothing to do about it but what doesn't need the radio.
-    let ids: Vec<_> = view.actions.iter().map(|a| a.id.as_str()).collect();
-    assert_eq!(ids, [SETUP, ALWAYS]);
+    let ids = |view: View| view.actions.into_iter().map(|a| a.id).collect::<Vec<_>>();
+    assert_eq!(ids(view), [ALWAYS]);
+
+    // A helper from another version, which can't do anything with this one.
+    let probe = Probe {
+        version: Some("0.0.1".into()),
+        problem: Some("Finish the update first.".into()),
+        ..Probe::default()
+    };
+    let (bob, _) = computer("Bob", tmp.path(), probe);
+    assert_eq!(ids(bob.view().await), [SETUP, ALWAYS]);
 }
 
 #[tokio::test]

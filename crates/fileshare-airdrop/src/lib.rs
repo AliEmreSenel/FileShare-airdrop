@@ -155,10 +155,7 @@ impl AirDrop {
             me: me.clone(),
             radio,
             // FileShare says before anything else.
-            settings: Mutex::new(ModuleSettings {
-                name: String::new(),
-                download_dir: PathBuf::new(),
-            }),
+            settings: Mutex::default(),
             data,
             ledger: Ledger::new(SCHEME),
             link: tokio::sync::Mutex::new(None),
@@ -498,20 +495,12 @@ impl AirDrop {
         // While it's up the radio is in use, whatever a probe makes of it.
         let problem = probe.problem.filter(|_| !state.receiving);
         let mut actions = Vec::new();
-        if probe.version.as_deref() != Some(env!("CARGO_PKG_VERSION")) {
-            let (title, detail) = match probe.version {
-                None => (
-                    "Set up AirDrop",
-                    "Installs its radio service. Asks for your password.",
-                ),
-                Some(_) => (
-                    "Finish the update",
-                    "Updates its radio service. Asks for your password.",
-                ),
-            };
+        // FileShare itself offers to set up what isn't there at all.
+        if probe.version.is_some_and(|v| v != env!("CARGO_PKG_VERSION")) {
+            let detail = "Updates its helper. Asks for your password.".into();
             actions.push(Action {
                 busy: state.setting_up,
-                ..action(SETUP, title, detail.into())
+                ..action(SETUP, "Finish the update", detail)
             });
         }
         if problem.is_none() {

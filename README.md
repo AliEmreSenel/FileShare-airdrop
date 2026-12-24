@@ -19,8 +19,8 @@ Or:
 fsh module install AliEmreSenel/FileShare-airdrop
 ```
 
-Then use *Set up AirDrop* (`fsh module use airdrop setup`), once. It asks for
-your password: the Wi-Fi link needs a small service that may send raw Wi-Fi
+Then set up its *helper* there (`fsh module helper airdrop on`), once. It asks
+for your password: the Wi-Fi link needs a small service that may send raw Wi-Fi
 frames, and a kernel module for [some networks](#the-kernel-module). See
 [`setup.sh`](setup.sh) for all it does.
 
@@ -60,10 +60,8 @@ devices that come to your network's channel are found.
 
 ## Remove
 
-```sh
-sudo ~/.local/state/fileshare/modules/airdrop/setup.sh --remove
-fsh module remove airdrop
-```
+Remove it in FileShare's settings, or `fsh module remove airdrop`. Its helper
+goes first, which asks for your password.
 
 ## Build
 
