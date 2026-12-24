@@ -1,5 +1,5 @@
 {
-  "interface": 1,
+  "interface": "1.0",
   "id": "airdrop",
   "type": "transfer",
   "name": "AirDrop",
