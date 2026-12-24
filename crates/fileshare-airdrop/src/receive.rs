@@ -3,7 +3,7 @@
 
 use crate::{
     archive::{Archive, Entry},
-    messages::{decode, encode, Answer, Ask, Discovered, MAX_BODY, MODEL},
+    messages::{decode, encode, Answer, Ask, AskFile, Discovered, MAX_BODY, MODEL},
     AirDrop,
 };
 use bytes::Bytes;
@@ -148,33 +148,19 @@ impl AirDrop {
         state: &Mutex<Conversation>,
     ) -> io::Result<Response<Full<Bytes>>> {
         let odd = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_string());
-        let items = ask.files.into_iter().map(|f| {
-            let path = f
-                .file_bom_path
-                .strip_prefix("./")
-                .unwrap_or(&f.file_name)
-                .to_string();
-            let named = path.rsplit('/').next() == Some(&f.file_name) && !f.file_name.is_empty();
-            // At most a folder around it, for a file.
-            let deep = path.matches('/').count() > usize::from(!f.file_is_directory);
-            if !named || deep || !safe(&path) {
-                return Err(odd(
-                    "The sender offered a file with a name that isn't safe.",
-                ));
-            }
-            Ok(Item {
-                name: f.file_name,
-                size: f.file_size,
-                directory: f.file_is_directory,
-                path,
-            })
-        });
+        let unsafe_name = || odd("The sender offered a file with a name that isn't safe.");
+        let items = ask
+            .files
+            .into_iter()
+            .map(|f| item(f).ok_or_else(unsafe_name));
         let items = items.collect::<io::Result<Vec<_>>>()?;
         if items.is_empty() == ask.items.is_empty() {
             return Err(odd("The sender offered nothing we can take."));
         }
         let (files, message) = if items.is_empty() {
-            (links(&ask.items), Some(clean(&ask.items.join("\n"), 2000)))
+            let shown: Vec<_> = ask.items.iter().map(|link| clean(link, 2000)).collect();
+            let shown = shown.join("\n").chars().take(2000).collect();
+            (links(&ask.items), Some(shown))
         } else {
             let each = items.iter().enumerate();
             (
@@ -199,26 +185,33 @@ impl AirDrop {
             (id, decision)
         };
         let (id, decision) = decision;
-        let reason = match timeout(ANSWER_WITHIN, decision).await {
+        let mut reason = "Declined";
+        let taken = match timeout(ANSWER_WITHIN, decision).await {
             Ok(Ok(Decision::Accept(dir))) => {
-                let settings = self.settings.lock().unwrap().clone();
-                let dir = dir.unwrap_or(settings.download_dir);
+                let usual = || self.settings.lock().unwrap().download_dir.clone();
+                let dir = dir.unwrap_or_else(usual);
                 let stop = self.ledger.accepted(id, dir.clone());
-                if items.is_empty() {
-                    let saved = save_links(&dir, &ask.items)?;
-                    self.complete(id, saved);
-                } else {
-                    state.lock().unwrap().accepted = Some(Accepted { dir, stop, items });
-                }
-                let body = encode(&Answer {
-                    receiver_computer_name: settings.name,
-                    receiver_model_name: MODEL.into(),
-                });
-                return Ok(answer(StatusCode::OK, body));
+                stop.map(|stop| (dir, stop))
             }
-            Ok(_) => "Declined",
-            Err(_) => "Not answered in time",
+            Ok(_) => None,
+            Err(_) => {
+                reason = "Not answered in time";
+                None
+            }
         };
+        if let Some((dir, stop)) = taken {
+            if items.is_empty() {
+                let saved = save_links(&dir, &ask.items)?;
+                self.complete(id, saved);
+            } else {
+                state.lock().unwrap().accepted = Some(Accepted { dir, stop, items });
+            }
+            let body = encode(&Answer {
+                receiver_computer_name: self.settings.lock().unwrap().name.clone(),
+                receiver_model_name: MODEL.into(),
+            });
+            return Ok(answer(StatusCode::OK, body));
+        }
         let reason = reason.into();
         self.ledger.finish(id, Status::Rejected { reason });
         Ok(answer(StatusCode::UNAUTHORIZED, Vec::new()))
@@ -393,21 +386,38 @@ fn links(urls: &[String]) -> Vec<FileSummary> {
         .collect()
 }
 
-/// A relative path that stays below where it starts, and reads as what it
-/// is: some characters make a name look like another one.
-fn safe(path: &str) -> bool {
-    let turns = |c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    path.split('/').all(|name| {
-        !matches!(name, "" | "." | "..")
-            && name.len() <= 255
-            && !name.chars().any(|c| c.is_control() || turns(c))
+/// What was offered, if it can be saved under the name it's shown by.
+fn item(f: AskFile) -> Option<Item> {
+    let path = f.file_bom_path.strip_prefix("./");
+    let path = path.unwrap_or(&f.file_name).to_string();
+    let named = path.rsplit('/').next() == Some(&f.file_name);
+    // At most a folder around it, for a file.
+    let deep = path.matches('/').count() > usize::from(!f.file_is_directory);
+    (named && !deep && safe(&path)).then_some(Item {
+        path,
+        name: f.file_name,
+        size: f.file_size,
+        directory: f.file_is_directory,
     })
 }
 
-/// Someone else's text, for showing: no control characters, no novels.
+/// A relative path that stays below where it starts, and reads as what it is.
+fn safe(path: &str) -> bool {
+    path.split('/').all(|name| {
+        !matches!(name, "" | "." | "..") && name.len() <= 255 && !name.chars().any(hidden)
+    })
+}
+
+/// Not seen itself, but in what's around it: some characters make a name look
+/// like another one.
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Someone else's text, for showing: one line, as it is, and no novels.
 fn clean(text: &str, max: usize) -> String {
-    let shown = |c: &char| !c.is_control() || *c == '\n';
-    text.trim().chars().filter(shown).take(max).collect()
+    let shown = text.trim().chars().filter(|c| !hidden(*c));
+    shown.take(max).collect()
 }
 
 /// `https://example.com/a?b` → `example.com.url`.
@@ -510,5 +520,108 @@ mod tests {
         }
         assert!(run("d/../../f", &f, &[item("d", "d", true)]).await.is_err());
         assert!(!safe("a\u{202e}gpj.exe") && safe("Zoë’s: what?.jpg"));
+        let shown = clean(" Mom\n\u{202e}reversed\u{7}", 64);
+        assert_eq!(shown, "Momreversed");
+    }
+
+    /// Ideally a stranger can write what was accepted, where it was accepted
+    /// to, and nothing else. So for all names made of these,
+    /// offered and sent: what's on the disk afterwards is what was offered, and
+    /// the system agrees that it's below where it should be.
+    #[tokio::test]
+    async fn whatever_is_offered_and_sent_only_that_is_written() {
+        const PARTS: [&str; 6] = ["a", "b", "._a", "..", ".", ""];
+        let mut names: Vec<String> = PARTS.map(String::from).into();
+        names.extend(PARTS.iter().flat_map(|a| PARTS.map(|b| format!("{a}/{b}"))));
+        names.extend(names.clone().iter().map(|n| format!("./{n}")));
+        let deeper = PARTS
+            .iter()
+            .flat_map(|a| PARTS.map(|b| format!("a/{a}/{b}")));
+        let anything: Vec<_> = names.iter().cloned().chain(deeper).collect();
+        let parts = |path: &str| {
+            let parts = Path::new(path).components().map(|c| match c {
+                std::path::Component::CurDir => Some(None),
+                std::path::Component::Normal(n) => Some(Some(n.to_owned())),
+                _ => None,
+            });
+            Some(
+                parts
+                    .collect::<Option<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect::<PathBuf>(),
+            )
+        };
+        let entry = |name: &str, directory: bool, data: &str| {
+            let mode = if directory { "040755" } else { "100644" };
+            let z = "000000";
+            format!(
+                "070707{z}{z}{mode}{z}{z}{z}{z}00000000000{:06o}{:011o}{name}\0{data}",
+                name.len() + 1,
+                data.len()
+            )
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut written = 0;
+        for (offered, directory) in names.iter().flat_map(|n| [(n, false), (n, true)]) {
+            for named in PARTS.map(String::from).iter().chain([offered]) {
+                let Some(item) = item(AskFile {
+                    file_name: named.clone(),
+                    file_bom_path: offered.clone(),
+                    file_is_directory: directory,
+                    ..AskFile::default()
+                }) else {
+                    continue;
+                };
+                // It's saved as one thing in the folder, by the name shown.
+                let name = parts(&item.name).expect("a plain name");
+                assert_eq!(name.as_os_str(), &*item.name);
+                assert_eq!(name.components().count(), 1);
+                for (sent, folder) in anything.iter().flat_map(|n| [(n, false), (n, true)]) {
+                    let to = tmp.path().join("1/2/3");
+                    std::fs::create_dir_all(&to).unwrap();
+                    let data = if folder { "" } else { "data" };
+                    let sent_all = entry(sent, folder, data) + &entry("TRAILER!!!", false, "");
+                    let (tx, rx) = mpsc::channel(1);
+                    let len = (1u32 << 31 | sent_all.len() as u32).to_be_bytes();
+                    tx.try_send([&len, sent_all.as_bytes()].concat().into())
+                        .unwrap();
+                    drop(tx);
+                    let items = std::slice::from_ref(&item);
+                    let result = unpack(Archive::new(rx, true), items, &to, |_| {}).await;
+
+                    let mut found = Vec::new();
+                    let mut look = vec![tmp.path().to_path_buf()];
+                    while let Some(dir) = look.pop() {
+                        for e in std::fs::read_dir(dir).unwrap() {
+                            let at = e.unwrap().path();
+                            if at.is_dir() {
+                                look.push(at);
+                            } else {
+                                found.push(at);
+                            }
+                        }
+                    }
+                    let what = format!("{item:?}, sent {sent:?} ({folder}): {result:?}, {found:?}");
+                    let offered = parts(&item.path).expect("a safe path");
+                    let is_it = parts(sent).and_then(|sent| {
+                        let rest = sent.strip_prefix(&offered).ok()?.to_owned();
+                        let whole = rest.as_os_str().is_empty();
+                        (!folder && whole != directory).then(|| match whole {
+                            true => to.join("0"),
+                            false => to.join("0").join(rest),
+                        })
+                    });
+                    match (&found[..], is_it) {
+                        ([], _) => {}
+                        ([one], Some(right)) if *one == right => written += 1,
+                        _ => panic!("{what}"),
+                    }
+                    std::fs::remove_dir_all(tmp.path().join("1")).unwrap();
+                }
+            }
+        }
+        // And it isn't by refusing everything.
+        assert!(written > 20, "{written}");
     }
 }

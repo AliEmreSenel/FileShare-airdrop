@@ -144,6 +144,33 @@ async fn files_and_folders_go_across_once_accepted() {
     assert_eq!(alice.found.lock().unwrap()[0].name, "Bob’s Laptop");
 }
 
+/// Ideally files go to whom they were meant for. Many iPhones are just called
+/// "iPhone".
+#[test]
+fn files_go_to_the_one_chosen() {
+    let device = |id: &str, name: &str| Device {
+        id: id.into(),
+        ..by_name(name)
+    };
+    let listed = [
+        device("1", "iPhone"),
+        device("2", "iPhone"),
+        device("3", "Zoë’s"),
+    ];
+    for to in &listed {
+        for d in &listed {
+            assert_eq!(meant(to, &listed, d), to == d);
+        }
+        // It has a new address since.
+        assert!(meant(to, &listed, &device("4", &to.name)));
+        assert!(!meant(to, &listed, &device("4", "Mac")));
+    }
+    // By name alone, listed or not.
+    for d in [&listed[2], &device("4", "zoë's")] {
+        assert!(meant(&by_name("Zoë's"), &listed, d));
+    }
+}
+
 #[tokio::test]
 async fn declining_reaches_the_sender_who_can_try_again() {
     let tmp = tempfile::tempdir().unwrap();

@@ -456,6 +456,51 @@ pub fn with_radiotap(frame: &[u8], rate: u8) -> Vec<u8> {
     out
 }
 
+/// Anyone in range can send anything. Ideally that never stops the link: these
+/// end, without a panic, for all bytes there are.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn no_capture_stops_the_link() {
+        let b: [u8; 26] = kani::any();
+        let len = kani::any_where(|n| *n <= b.len());
+        if let Some((frame, _)) = radiotap(&b[..len]) {
+            // What it leaves is the frame's own, without what's before it.
+            assert!(frame.len() + 8 <= len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn no_sequence_stops_the_link() {
+        let v: [u8; 40] = kani::any();
+        let len = kani::any_where(|n| *n <= v.len());
+        let _ = sequence(&v[..len]);
+    }
+
+    /// Several things said in one.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn no_short_advert_stops_the_link() {
+        let b: [u8; 11] = kani::any();
+        let len = kani::any_where(|n| *n <= b.len());
+        let _ = advert(kani::any(), &b[..len]);
+    }
+
+    /// One of them, long enough for all we read of it. A test in `node` has the
+    /// other lengths.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn nothing_said_stops_the_link() {
+        let mut b: [u8; 3 + 38] = kani::any();
+        (b[1], b[2]) = (38, 0);
+        let _ = advert(kani::any(), &b);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

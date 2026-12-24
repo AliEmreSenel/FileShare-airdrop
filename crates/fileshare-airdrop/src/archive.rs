@@ -347,7 +347,10 @@ mod tests {
             tx.try_send(part.to_vec().into()).unwrap();
         }
         drop(tx);
-        let mut archive = Archive::new(rx, dvzip);
+        entries(Archive::new(rx, dvzip)).await
+    }
+
+    async fn entries(mut archive: Archive) -> io::Result<Vec<(String, Option<Vec<u8>>)>> {
         let mut out = Vec::new();
         while let Some(e) = archive.next().await? {
             out.push(match e {
@@ -411,6 +414,62 @@ mod tests {
         let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
         gz.write_all(&plain).unwrap();
         assert_eq!(list(&gz.finish().unwrap(), false).await.unwrap(), want);
+    }
+
+    /// Ideally nothing anyone sends does more than fail. So for each byte of an
+    /// archive set to others: reading ends, and says the same no matter how the
+    /// network cuts it.
+    #[tokio::test]
+    async fn damage_only_makes_it_fail() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f"), b"hello").unwrap();
+        let plan = Plan::new(&[("f".to_string(), tmp.path().join("f"))]).unwrap();
+        let (tx, mut rx) = mpsc::channel(9);
+        plan.write(tx).await;
+        let framed = rx.recv().await.unwrap().unwrap();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&framed[4..]).unwrap();
+        let mut zipped = ZlibEncoder::new(Vec::new(), Compression::fast());
+        zipped.write_all(&framed[4..]).unwrap();
+        let zipped = zipped.finish().unwrap();
+        let zipped = [&(zipped.len() as u32).to_be_bytes(), &zipped[..]].concat();
+        for (whole, dvzip) in [
+            (framed.to_vec(), true),
+            (zipped, true),
+            (gz.finish().unwrap(), false),
+        ] {
+            assert_eq!(list(&whole, dvzip).await.unwrap().len(), 2);
+            for at in 0..whole.len() {
+                let was = whole[at];
+                for new in [
+                    0,
+                    1,
+                    0x7f,
+                    0x80,
+                    0xff,
+                    b'0',
+                    b'7',
+                    b'9',
+                    b'/',
+                    was ^ 1,
+                    was ^ 4,
+                ] {
+                    let mut sent = whole.clone();
+                    sent[at] = new;
+                    let mut read = Vec::new();
+                    for cut in [sent.len(), at, at + 1, 7] {
+                        let (a, b) = sent.split_at(cut);
+                        let (tx, rx) = mpsc::channel(2);
+                        for part in [a, b].into_iter().filter(|p| !p.is_empty()) {
+                            tx.try_send(part.to_vec().into()).unwrap();
+                        }
+                        drop(tx);
+                        read.push(entries(Archive::new(rx, dvzip)).await.ok());
+                    }
+                    assert!(read.iter().all(|r| *r == read[0]), "{at} {new}: {read:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -107,6 +107,40 @@ impl Pace {
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// From anything it can come to in a second it comes to another such: it
+    /// never allows more than there is, and never remembers as working what
+    /// just didn't.
+    #[kani::proof]
+    fn it_stays_within_what_there_is() {
+        let mut pace = Pace {
+            level: kani::any(),
+            known: kani::any(),
+            wait: kani::any(),
+            good: kani::any(),
+            new: kani::any(),
+            fell: kani::any(),
+            silent: kani::any(),
+            first: kani::any(),
+            again: kani::any(),
+        };
+        let fine = |p: &Pace| p.level <= TOP && p.fell <= TOP && p.known.is_none_or(|k| k < TOP);
+        kani::assume(fine(&pace));
+        // A second has fewer frames than that, and a stay fewer seconds.
+        kani::assume(pace.first < 1 << 24 && pace.again < 1 << 24 && pace.good < u32::MAX);
+        let (level, first, again) = (pace.level, pace.first, pace.again);
+        pace.second();
+        assert!(fine(&pace));
+        assert!(pace.level <= level + 1);
+        if again > first {
+            assert!(pace.level <= level);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,6 +23,9 @@ const RESTING: [usize; 3] = [10, 8, 2];
 const SLOT: u64 = 64 * TU;
 /// How far data stays from where a slot begins and ends.
 const GUARD: u64 = 3 * TU;
+/// How long the radio is at home at least between two visits. By the clock we
+/// follow it's a slot, but that is someone else's, who may set it any time.
+const HOME: u64 = 48 * TU;
 const ADVERT_EVERY: u64 = 110 * TU;
 const SECOND: u64 = 1_000_000;
 /// A busy iPhone can miss several slots.
@@ -80,6 +83,29 @@ impl Peer {
     }
 }
 
+/// Leaves the computer's Wi-Fi its time. The slots do that too, but by a clock
+/// that others have us follow, and they may say anything.
+#[derive(Default)]
+struct Visits {
+    /// When the last one ends.
+    until: u64,
+}
+
+impl Visits {
+    /// Whether the radio may be away from `t` to `until`.
+    fn may(&mut self, t: u64, until: u64) -> bool {
+        if until <= self.until {
+            // Still the same one.
+            return true;
+        }
+        let may = t >= self.until + HOME && until - t <= SLOT;
+        if may {
+            self.until = until;
+        }
+        may
+    }
+}
+
 pub struct Node {
     addr: Mac,
     name: String,
@@ -98,6 +124,7 @@ pub struct Node {
     election: Election,
     /// The channel we're on in each slot, while following someone.
     slots: Option<Sequence>,
+    visits: Visits,
     peers: BTreeMap<Mac, Peer>,
     waiting: VecDeque<(u64, Packet)>,
     /// From those who haven't introduced themselves: an answer couldn't
@@ -125,6 +152,7 @@ impl Node {
             count: 0,
             election: Election::own(addr),
             slots: None,
+            visits: Visits::default(),
             peers: BTreeMap::new(),
             waiting: VecDeque::new(),
             early: VecDeque::new(),
@@ -168,9 +196,10 @@ impl Node {
 
     /// The channel the radio has to visit at `t`, if any, and when that
     /// slot ends.
-    pub fn visit(&self, t: u64) -> (Option<u8>, u64) {
-        let c = self.channel(self.slot(t));
-        ((c != self.home).then_some(c), t + self.left(t))
+    pub fn visit(&mut self, t: u64) -> (Option<u8>, u64) {
+        let (c, until) = (self.channel(self.slot(t)), t + self.left(t));
+        let away = c != self.home && self.visits.may(t, until);
+        (away.then_some(c), until)
     }
 
     /// Where we'll be, to meet one who is there. First the slot they keep when
@@ -204,7 +233,8 @@ impl Node {
                 if to_us {
                     self.pace.heard(frame[1] & RETRY != 0);
                 }
-                packets.retain(|p| p.to == us || wire::multicast(p.to));
+                // From themselves, and for us.
+                packets.retain(|p| p.from == from && (p.to == us || wire::multicast(p.to)));
                 let mut peer = self.peers.get_mut(&from);
                 if let Some(p) = &mut peer {
                     p.heard = now;
@@ -220,16 +250,18 @@ impl Node {
                         }
                     }
                     None => {
-                        let own = packets.into_iter().filter(|p| p.from == from);
                         let room = QUEUE - self.early.len();
-                        self.early.extend(own.take(room).map(|p| (now, p)));
+                        let packets = packets.into_iter().take(room);
+                        self.early.extend(packets.map(|p| (now, p)));
                     }
                 }
             }
             Some(Heard::Many(from, asked)) if self.expects && frame[4..10] == self.addr => {
                 let seq = self.seq();
                 if let Some(peer) = self.peers.get_mut(&from).filter(|p| p.known()) {
-                    peer.orders.insert(asked.kind, Order::new(asked.first));
+                    if let Some(old) = peer.orders.insert(asked.kind, Order::new(asked.first)) {
+                        old.end(&mut |p| out.push(Out::Deliver(p)));
+                    }
                     out.push(Out::Expect(from, wire::many(from, self.addr, seq, asked)));
                 }
             }
@@ -291,16 +323,17 @@ impl Node {
     }
 
     /// The card no longer expects anyone: what to tell them.
-    pub fn expect_nobody(&mut self) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
+    pub fn expect_nobody(&mut self, out: &mut Vec<Out>) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
         let us = self.addr;
         for (mac, peer) in &mut self.peers {
-            for kind in std::mem::take(&mut peer.orders).into_keys() {
+            for (kind, order) in std::mem::take(&mut peer.orders) {
+                order.end(&mut |p| out.push(Out::Deliver(p)));
                 self.seq = (self.seq + 1) & 0xfff;
-                out.push(wire::no_more(*mac, us, self.seq, kind));
+                frames.push(wire::no_more(*mac, us, self.seq, kind));
             }
         }
-        out
+        frames
     }
 
     /// Room for the computer to send more.
@@ -308,8 +341,12 @@ impl Node {
         self.waiting.len() < QUEUE
     }
 
-    /// The computer sends a packet.
+    /// The computer sends a packet. From our address only: the driver may crash
+    /// at any other.
     pub fn send(&mut self, now: u64, packet: Packet) {
+        if packet.from != self.addr {
+            return;
+        }
         if wire::multicast(packet.to) || self.peers.contains_key(&packet.to) {
             self.waiting.push_back((now, packet));
         }
@@ -450,6 +487,34 @@ impl Node {
                 self.slots = None;
             }
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Ideally the computer's Wi-Fi never notices any of this. So whatever
+    /// others say, and however they set the clock: the radio is never away for
+    /// longer than a slot, and then home for `HOME` at least. One step from
+    /// anywhere it can be, so for as long as it runs.
+    #[kani::proof]
+    fn the_radio_is_home_most_of_the_time() {
+        let (mut left, mut back): (u64, u64) = kani::any();
+        kani::assume(left <= back && back - left <= SLOT && back < 1 << 60);
+        let mut visits = Visits { until: back };
+        let (t, until): (u64, u64) = kani::any();
+        kani::assume(left <= t && t < until && until < 1 << 61);
+        if visits.may(t, until) {
+            if t > back {
+                assert!(t - back >= HOME);
+                left = t;
+            }
+            back = back.max(until);
+        }
+        assert!(back - left <= SLOT);
+        assert_eq!(visits.until, back);
+        kani::cover!(left == t);
     }
 }
 
@@ -660,9 +725,96 @@ mod tests {
             });
             assert_eq!(sent, Some(rate));
         }
-        let stop = node.expect_nobody();
-        assert_eq!(stop[0][24..], [3, 2, 0, 0, 1, 0]);
+        // What's still waiting for others isn't lost, whether the phone counts
+        // anew or the radio leaves.
+        let held =
+            |out: &[Out]| matches!(out[0], Out::Deliver(Packet { ref ip, .. }) if ip[1] == 16);
+        for again in [true, false] {
+            assert_eq!(heard(&mut node, 16), [0u8; 0]);
+            let mut out = Vec::new();
+            if again {
+                node.heard(6, None, &ask, &mut out);
+                assert_eq!(heard(&mut node, 12), [12]);
+                assert_eq!(heard(&mut node, 13), [13]);
+                assert_eq!(heard(&mut node, 14), [14]);
+            } else {
+                let stop = node.expect_nobody(&mut out);
+                assert_eq!(stop[0][24..], [3, 2, 0, 0, 1, 0]);
+            }
+            assert!(held(&out), "{out:?}");
+        }
         assert_eq!(heard(&mut node, 20), [20]);
+    }
+
+    /// Ideally the computer gets from the link what someone on it sent to us, and
+    /// nobody can do more than fail. So with a frame of each kind, each byte of
+    /// it set to anything, or cut short anywhere, one after the other:
+    #[test]
+    fn whatever_is_heard_only_packets_for_us_come_of_it() {
+        let phone = Phone {
+            slots: idle(),
+            clock: 0,
+        };
+        let packet = Packet {
+            to: US,
+            from: PHONE,
+            ip: vec![0x60; 5],
+        };
+        let data = wire::data(&packet, 1, 0);
+        let (header, body) = data.split_at(24);
+        let numbered = |quality: [u8; 2], rest: &[u8]| {
+            let mut f = [header, &quality, rest].concat();
+            f[0] = 0x88;
+            f
+        };
+        let part = [&US[..], &PHONE, &(body.len() as u16).to_be_bytes(), body].concat();
+        let mut ask = header.to_vec();
+        ask[0] = 0xd0;
+        ask.extend([0x03, 0x00, 0x67, 0x03, 0x10, 0x00, 0x00, 0xc0, 0x00]);
+        let mut frames = vec![
+            phone.advert(1),
+            numbered([0, 0], body),
+            numbered([0x80, 0], &[&part[..], &[0], &part].concat()),
+            data,
+            // From here on what has the same number is dropped.
+            ask,
+        ];
+        // All there is to say in an advert, at every length.
+        let start = phone.advert(1)[..24 + 16].to_vec();
+        let said = (0..=u8::MAX).flat_map(|kind| (0..=45).map(move |len| (kind, len)));
+        frames.extend(said.flat_map(|(kind, len)| {
+            [0, 1, 15, 0xff].map(|b| [&start[..], &[kind, len, 0], &vec![b; len.into()]].concat())
+        }));
+        let mut node = Node::new(US, "us", 36, Some(44), 0);
+        node.expects = true;
+        let (mut now, mut got, mut out) = (1, 0, Vec::new());
+        let mut hear = |frame: &[u8], signal| {
+            now += 100;
+            node.heard(now, signal, frame, &mut out);
+            node.poll(now, 1, &mut out);
+            for o in out.drain(..) {
+                if let Out::Deliver(p) = o {
+                    assert!(p.to == US || wire::multicast(p.to), "{p:?}");
+                    assert_eq!(p.from[..], frame[10..16], "{p:?}");
+                    got += 1;
+                }
+            }
+        };
+        for (i, whole) in frames.iter().enumerate() {
+            // Or it would have been forgotten by now.
+            hear(&frames[0], None);
+            // The latter are damaged as they are.
+            for at in 0..if i < 5 { whole.len() } else { 0 } {
+                hear(&whole[..at], None);
+                let mut frame = whole.clone();
+                for b in 0..=u8::MAX {
+                    frame[at] = b;
+                    hear(&frame, Some(b as i8));
+                }
+            }
+            hear(whole, None);
+        }
+        assert!(got > 1000, "{got}");
     }
 
     #[test]
@@ -708,5 +860,75 @@ mod tests {
             );
         }
         assert!(node.peers.len() <= MAX_PEERS);
+    }
+
+    /// Someone close by, with the highest metric there is, who has us follow
+    /// their clock. In each advert it says whatever keeps us on 44.
+    #[test]
+    fn nobody_keeps_the_radio_from_home() {
+        for every in [500, 7_000, 20_000, 64 * TU, 90_000] {
+            let mut node = Node::new(US, "us", 36, Some(44), 0);
+            let (mut asked, mut left, mut back) = (0, None, None::<u64>);
+            for now in (0..10 * SECOND).step_by(500) {
+                if now % every < 500 {
+                    let own = Own {
+                        addr: PHONE,
+                        name: "",
+                        channel: 44,
+                        // Slot 10 has just begun.
+                        time: (64, 40),
+                        sequence: idle(),
+                        election: Election {
+                            metric: u32::MAX,
+                            ..Election::own(PHONE)
+                        },
+                        fastest: 0,
+                    };
+                    let advert = wire::advertise(&own, true, 0, now);
+                    node.heard(now, None, &advert, &mut Vec::new());
+                }
+                let gone = left.map_or(0, |since| now - since);
+                assert!(gone <= SLOT + 500, "{every}: {gone} away");
+                if now < asked {
+                    continue;
+                }
+                // As the radio does.
+                let (away, until) = node.visit(now);
+                asked = until;
+                match (away, left) {
+                    (Some(_), None) => {
+                        let home = back.map_or(u64::MAX, |back| now - back);
+                        assert!(home >= HOME, "{every}: only {home} at home");
+                        left = Some(now);
+                    }
+                    (None, Some(_)) => (left, back) = (None, Some(now)),
+                    _ => {}
+                }
+            }
+            assert!(back.is_some(), "{every}: it never left");
+        }
+    }
+
+    /// The driver crashes at frames from an address that isn't the card's.
+    #[test]
+    fn nothing_is_sent_from_another_address() {
+        let mut node = Node::new(US, "us", 44, None, 0);
+        let mut out = Vec::new();
+        for from in [PHONE, [0; 6], [0xff; 6], US] {
+            let (to, ip) = ([0x33; 6], vec![0x60]);
+            node.send(0, Packet { to, from, ip });
+        }
+        (0..2 * SLOT)
+            .step_by(1000)
+            .for_each(|t| _ = node.poll(t, 9, &mut out));
+        let mut data = 0;
+        for o in &out {
+            let (Out::Advertise(f) | Out::Data(f, _)) = o else {
+                continue;
+            };
+            data += usize::from(matches!(o, Out::Data(..)));
+            assert_eq!(f[10..16], US);
+        }
+        assert_eq!(data, 1);
     }
 }

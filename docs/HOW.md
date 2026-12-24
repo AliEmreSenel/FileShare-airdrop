@@ -116,6 +116,27 @@ which nobody else touches.
 None of this is tried on a real computer first: `tests/vm/run.sh` runs the link
 and the module on simulated cards in a virtual machine.
 
+## What it keeps to
+
+Anyone nearby can send anything. Each of these says what should be so, and is
+checked against the code in every case there is, within the limits given, by
+[Kani](https://model-checking.github.io/kani/) or by a test that goes through
+them all.
+
+| Always | Checked | Where |
+| --- | --- | --- |
+| The computer's Wi-Fi doesn't notice: the radio is never away for longer than a slot, and then home for most of one, whatever clock others announce. | From any state, for good (Kani) | `node.rs` |
+| Nothing is sent from another address, and what's delivered was for us and from who sent it. | Every kind of frame, each byte set to anything | `node.rs` |
+| Nothing heard stops the link. | The same, and all bytes up to the lengths in the proofs (Kani) | `node.rs`, `wire.rs` |
+| What the card confirmed is delivered: in order, once, and at most 250 ms after it came. | All orders of six events | `order.rs` |
+| Others are told a speed there is. | From any state (Kani) | `pace.rs` |
+| Only what was offered and accepted is written, as the kind it was, under the name shown, in the folder chosen. | All names of up to three parts out of six, offered and sent | `receive.rs` |
+| A damaged archive or message is refused and nothing more. | Each byte, set to others | `archive.rs`, `messages.rs` |
+| Files go to the device chosen, though others have its name. | | `tests.rs` |
+
+That nothing is saved after a no is up to FileShare's list of transfers, and is
+checked there.
+
 ## Not there
 
 AirDrop with contacts, sending links to web pages, resuming what broke off.

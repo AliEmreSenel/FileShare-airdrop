@@ -25,10 +25,20 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y clang llvm
       - run: cargo clippy -p fileshare-airdrop --target wasm32-wasip2 --locked -- -D warnings
 
+  proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup
+      # Without the checks for raw pointers, which what's proven has none of.
+      - run: >-
+          cargo kani -p fileshare-awdl -Z unstable-options --output-format terse
+          --no-memory-safety-checks --no-assertion-reach-checks --harness-timeout 10m -j 3
+
   # A tag v1.2.3 publishes the package that `fsh module install` gets.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: check
+    needs: [check, proofs]
     permissions:
       contents: write
     # The oldest glibc on offer, so the link runs on most distributions.

@@ -329,7 +329,11 @@ impl AirDrop {
                 answered.insert(at);
                 let found = wanted(&device);
                 let mut list = self.found.lock().unwrap();
-                list.retain(|d| d.id != device.id);
+                // Whoever goes by its name and is gone was probably this one,
+                // which has a new address now and then.
+                let here: Vec<_> = link.peers().iter().map(|p| p.ip().to_string()).collect();
+                let gone = |d: &Device| same_name(&d.name, &device.name) && !here.contains(&d.id);
+                list.retain(|d| d.id != device.id && !gone(d));
                 list.push(device);
                 if found {
                     return Some(at);
@@ -368,12 +372,7 @@ impl AirDrop {
         Ok(())
     }
 
-    fn start_send(
-        self: &Arc<Self>,
-        id: TransferId,
-        name: String,
-        paths: Vec<PathBuf>,
-    ) -> Result<()> {
+    fn start_send(self: &Arc<Self>, id: TransferId, to: Device, paths: Vec<PathBuf>) -> Result<()> {
         let bad = |e: String| IpcError::InvalidParams(e);
         let paths = paths
             .into_iter()
@@ -395,12 +394,12 @@ impl AirDrop {
         if files.is_empty() {
             return Err(bad("nothing to send".into()));
         }
-        let again = (name.clone(), paths.clone());
-        let mut stop = self.ledger.sending(id, &name, Some(&name), files, again);
+        let (again, name) = ((to.id.clone(), paths.clone()), &to.name);
+        let mut stop = self.ledger.sending(id, name, Some(name), files, again);
         let me = self.clone();
         tokio::spawn(async move {
             let status = tokio::select! {
-                sent = me.awake(me.push(id, &name, paths)) => match sent {
+                sent = me.awake(me.push(id, &to, paths)) => match sent {
                     Ok(true) => TransferStatus::Completed,
                     Ok(false) => TransferStatus::Rejected { reason: "Declined".into() },
                     Err(e) => TransferStatus::Failed { reason: e.to_string() },
@@ -422,7 +421,7 @@ impl AirDrop {
     }
 
     /// Whether they were accepted; they've arrived if so.
-    async fn push(&self, id: TransferId, name: &str, paths: Vec<PathBuf>) -> io::Result<bool> {
+    async fn push(&self, id: TransferId, to: &Device, paths: Vec<PathBuf>) -> io::Result<bool> {
         let mut items: Vec<(String, PathBuf)> = Vec::new();
         for path in paths {
             // Checked when the paths were collected.
@@ -437,10 +436,12 @@ impl AirDrop {
             items.push((unique, path));
         }
         let link = self.link().await?;
+        let listed = self.found.lock().unwrap().clone();
         let there = self
-            .look(&link, REACH_WITHIN, |d| same_name(&d.name, name))
+            .look(&link, REACH_WITHIN, |d| meant(to, &listed, d))
             .await
             .ok_or_else(|| {
+                let name = &to.name;
                 io::Error::other(format!(
                     "{name} didn't answer. Unlock it, and set AirDrop to Everyone for 10 Minutes."
                 ))
@@ -496,7 +497,10 @@ impl AirDrop {
         let problem = probe.problem.filter(|_| !state.receiving);
         let mut actions = Vec::new();
         // FileShare itself offers to set up what isn't there at all.
-        if probe.version.is_some_and(|v| v != env!("CARGO_PKG_VERSION")) {
+        if probe
+            .version
+            .is_some_and(|v| v != env!("CARGO_PKG_VERSION"))
+        {
             let detail = "Updates its helper. Asks for your password.".into();
             actions.push(Action {
                 busy: state.setting_up,
@@ -632,6 +636,22 @@ fn same_name(a: &str, b: &str) -> bool {
     plain(a) == plain(b)
 }
 
+fn by_name(name: &str) -> Device {
+    Device {
+        id: name.into(),
+        name: name.into(),
+        model: None,
+    }
+}
+
+/// Whether `d` is the one `to` was chosen for: a device from the list, or just
+/// a name, which is then its id as well. It may have a new address by now, but
+/// whoever is `listed` under another one is someone else.
+fn meant(to: &Device, listed: &[Device], d: &Device) -> bool {
+    let another = to.id != to.name && listed.iter().any(|l| l.id == d.id);
+    d.id == to.id || same_name(&d.name, &to.name) && !another
+}
+
 #[async_trait]
 impl TransferBridge for AirDrop {
     fn name(&self) -> &'static str {
@@ -672,9 +692,9 @@ impl TransferBridge for AirDrop {
             .iter()
             .find(|d| d.id == to)
             .cloned();
-        let name = listed.map_or_else(|| to.to_string(), |d| d.name);
         let id = TransferId::random();
-        self.me()?.start_send(id, name, paths)?;
+        self.me()?
+            .start_send(id, listed.unwrap_or_else(|| by_name(to)), paths)?;
         Ok(id)
     }
 
@@ -695,8 +715,11 @@ impl TransferBridge for AirDrop {
     }
 
     async fn retry(&self, id: TransferId) -> Result<()> {
-        let (name, paths) = self.ledger.take_resend(id)?;
-        self.me()?.start_send(id, name, paths)
+        let name = self.ledger.get(id)?.peer_name;
+        let (to, paths) = self.ledger.take_resend(id)?;
+        let mut device = by_name(&name.unwrap_or_else(|| to.clone()));
+        device.id = to;
+        self.me()?.start_send(id, device, paths)
     }
 }
 

@@ -100,8 +100,8 @@ pub fn decode<T: DeserializeOwned>(body: &[u8]) -> io::Result<T> {
     plist::from_bytes(body).map_err(|_| bad())
 }
 
-/// Refuse lists that are small but unfold into something huge: objects can
-/// be shared, and shared ones shared again.
+/// Refuse what the library can't take. Above all lists that are small but unfold
+/// into something huge: objects can be shared, and shared ones shared again.
 fn check(body: &[u8]) -> Option<()> {
     struct List<'a> {
         body: &'a [u8],
@@ -136,6 +136,11 @@ fn check(body: &[u8]) -> Option<()> {
             let children = match marker >> 4 {
                 0xa | 0xc => len,
                 0xd => len.checked_mul(2)?,
+                3 => {
+                    // The library panics at dates out of reach.
+                    let since = self.body.get(at..at + 8)?.try_into().ok()?;
+                    return (f64::from_be_bytes(since).abs() < 1e10).then_some(());
+                }
                 kind => return self.spend(if kind < 4 { 0 } else { len }),
             };
             if depth == 0 {
@@ -238,9 +243,17 @@ mod tests {
         bomb.extend([0, 0, 0, 0, 0, 0, 2, 1]);
         bomb.extend([8u64, 0, table].iter().flat_map(|n| n.to_be_bytes()));
         assert!(check(&bomb).is_none());
+        let whole = encode(&ask);
         for cut in 0..60 {
-            let whole = encode(&ask);
             assert!(decode::<Ask>(&whole[..whole.len() - 1 - cut]).is_err());
+        }
+        // Nor does damage do more than make it fail, whichever byte it's in.
+        for at in 0..whole.len() {
+            for new in 0..=255 {
+                let mut sent = whole.clone();
+                sent[at] = new;
+                let _ = decode::<Ask>(&sent);
+            }
         }
     }
 }

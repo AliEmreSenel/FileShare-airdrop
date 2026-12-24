@@ -506,7 +506,7 @@ impl Radio {
                         self.node.send(now, p);
                     }
                 }
-                n = next(&self.events, &mut event) => self.happened(&event[..n?])?,
+                n = next(&self.events, &mut event) => self.happened(&event[..n?], &mut out)?,
                 () = sleep_until(wake.into()) => {}
                 _ = second.tick() => {
                     if let Some(kept) = self.kept.as_ref().filter(|_| known != self.node.pace.known) {
@@ -532,7 +532,7 @@ impl Radio {
     }
 
     /// The radio is elsewhere now, or somebody else wants it.
-    fn happened(&mut self, event: &[u8]) -> io::Result<()> {
+    fn happened(&mut self, event: &[u8], out: &mut Vec<Out>) -> io::Result<()> {
         if self.station.freq.is_some() {
             match visiting(event, self.station.index) {
                 Some(Some(freq)) => self.node.here = channel(freq),
@@ -559,7 +559,7 @@ impl Radio {
                 // Only once it's over: rtw89 would cut it short, and then not
                 // send anything any more.
                 if self.anchored {
-                    for f in self.node.expect_nobody() {
+                    for f in self.node.expect_nobody(out) {
                         let _ = self.transmit(&wire::with_radiotap(&f, ADVERT_RATE));
                     }
                     self.expected.clear();
