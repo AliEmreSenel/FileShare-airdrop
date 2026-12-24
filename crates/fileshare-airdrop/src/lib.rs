@@ -25,7 +25,7 @@ use fileshare_module::ipc::{
     ledger::{cancelled, file},
     Decision, IpcError, Ledger, Result, TransferBridge,
 };
-use fileshare_module::{open, Act, Action, Guest, ModuleSettings, Open, Person, View};
+use fileshare_module::{data, open, run, Act, Action, Guest, ModuleSettings, Open, Person, View};
 use mdns::Announcement;
 use std::{
     collections::HashSet,
@@ -42,6 +42,13 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+
+/// The module, until it's told to stop: what its `main` does, or a FileShare
+/// it's compiled into (`docs/MODULES.md` there).
+pub async fn airdrop() -> Result<()> {
+    let airdrop = AirDrop::new(Arc::new(awdl::Service), data());
+    run(airdrop, AirDrop::run).await
+}
 
 const SCHEME: &str = "airdrop://";
 /// How long to look for devices when asked to. A sleeping iPhone takes up to

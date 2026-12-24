@@ -1,10 +1,12 @@
 {
   "interface": 1,
   "id": "airdrop",
+  "type": "transfer",
   "name": "AirDrop",
   "version": "0.1.0",
   "description": "Files to and from iPhones, iPads and Macs nearby. Unofficial: not made or approved by Apple.",
   "homepage": "https://github.com/AliEmreSenel/FileShare-airdrop",
+  "capabilities": ["send", "receive", "retry"],
   "needs": ["local-network", "bluetooth", "administrator"],
   "service": { "setup": "setup.sh", "socket": "/run/fileshare-awdl.sock" }
 }

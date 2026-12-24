@@ -11,6 +11,7 @@
 //! of AWDL's own, if it can, never for two slots in a row. Without a
 //! connection it's on one of them all the time.
 
+use crate::order::Order;
 use crate::pace::Pace;
 use crate::wire::{self, Advert, Election, Heard, Mac, Own, Packet, Sequence, SLOTS, TU};
 use std::collections::{BTreeMap, VecDeque};
@@ -43,6 +44,9 @@ pub enum Out {
     /// Broadcast what we say about ourselves.
     Advertise(Vec<u8>),
     Data(Vec<u8>),
+    /// Have the card confirm what this one sends, many frames at once, and
+    /// then say so.
+    Expect(Mac, Vec<u8>),
     /// For the computer.
     Deliver(Packet),
     /// Somebody can be reached, or no longer.
@@ -58,6 +62,8 @@ struct Peer {
     sequence: Sequence,
     full: bool,
     versioned: bool,
+    /// The kinds of data it sends many frames of at once.
+    orders: BTreeMap<u8, Order>,
 }
 
 impl Peer {
@@ -76,6 +82,9 @@ pub struct Node {
     away: Option<u8>,
     /// Where the radio is; 0 when it's elsewhere.
     pub here: u8,
+    /// Whether the card can be told whom to expect frames from, and confirms
+    /// many at once then.
+    pub expects: bool,
     /// When the slot of quarter `count` began.
     began: i64,
     count: u16,
@@ -104,6 +113,7 @@ impl Node {
             home,
             away,
             here: home,
+            expects: false,
             began: now as i64,
             count: 0,
             election: Election::own(addr),
@@ -181,24 +191,39 @@ impl Node {
                     self.introduced(now, from, a, out);
                 }
             }
-            Some(Heard::Data(from, packets)) if from != self.addr => {
-                let known = self.peers.get_mut(&from).is_some_and(|p| {
-                    p.heard = now;
-                    p.known()
-                });
+            Some(Heard::Data(from, mut packets, order)) if from != self.addr => {
                 let us = self.addr;
-                if frame[4..10] == us {
+                let to_us = frame[4..10] == us;
+                if to_us {
                     self.pace.heard(frame[1] & RETRY != 0);
                 }
-                for p in packets {
-                    if p.to != us && !wire::multicast(p.to) {
-                        continue;
+                packets.retain(|p| p.to == us || wire::multicast(p.to));
+                let peer = self.peers.get_mut(&from).map(|p| {
+                    p.heard = now;
+                    p
+                });
+                let mut deliver = |p| out.push(Out::Deliver(p));
+                match peer.filter(|p| p.known()) {
+                    Some(peer) => {
+                        let order = order.filter(|_| to_us);
+                        let order = order.and_then(|(k, n)| Some((peer.orders.get_mut(&k)?, n)));
+                        match order {
+                            Some((order, n)) => order.take(now, n, packets, &mut deliver),
+                            None => packets.into_iter().for_each(deliver),
+                        }
                     }
-                    if known {
-                        out.push(Out::Deliver(p));
-                    } else if self.early.len() < QUEUE && p.from == from {
-                        self.early.push_back((now, p));
+                    None => {
+                        let own = packets.into_iter().filter(|p| p.from == from);
+                        let room = QUEUE - self.early.len();
+                        self.early.extend(own.take(room).map(|p| (now, p)));
                     }
+                }
+            }
+            Some(Heard::Many(from, asked)) if self.expects && frame[4..10] == self.addr => {
+                let seq = self.seq();
+                if let Some(peer) = self.peers.get_mut(&from).filter(|p| p.known()) {
+                    peer.orders.insert(asked.kind, Order::new(asked.first));
+                    out.push(Out::Expect(from, wire::many(from, self.addr, seq, asked)));
                 }
             }
             _ => {}
@@ -219,6 +244,7 @@ impl Node {
             sequence: [0; SLOTS],
             full: false,
             versioned: false,
+            orders: BTreeMap::new(),
         });
         let before = peer.known();
         peer.heard = now;
@@ -246,6 +272,19 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// The card no longer expects anyone: what to tell them.
+    pub fn expect_nobody(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let us = self.addr;
+        for (mac, peer) in &mut self.peers {
+            for kind in std::mem::take(&mut peer.orders).into_keys() {
+                self.seq = (self.seq + 1) & 0xfff;
+                out.push(wire::no_more(*mac, us, self.seq, kind));
+            }
+        }
+        out
     }
 
     /// Room for the computer to send more.
@@ -282,6 +321,9 @@ impl Node {
             self.waiting.retain(|(at, _)| now - at < STALE);
             self.early.retain(|(at, _)| now - at < STALE);
             self.follow();
+        }
+        for order in self.peers.values_mut().flat_map(|p| p.orders.values_mut()) {
+            order.tick(now, &mut |p| out.push(Out::Deliver(p)));
         }
         for (full, every) in [(false, ADVERT_EVERY), (true, self.left(now) + SLOT / 2)] {
             let next = if full {
@@ -526,6 +568,64 @@ mod tests {
         let silent = [6, 0, 149, 0, 0, 0, 0, 0, 6, 0, 44, 0, 0, 0, 0, 0];
         assert_eq!(visits(busy), [0, 3, 5, 10, 12]);
         assert_eq!(visits(silent), [10]);
+    }
+
+    #[test]
+    fn many_frames_at_once_are_put_in_order() {
+        let mut node = Node::new(US, "us", 44, None, 0);
+        let phone = Phone {
+            slots: [44; SLOTS],
+            clock: 0,
+        };
+        let mut out = Vec::new();
+        node.heard(1, None, &phone.advert(1), &mut out);
+        // As captured, but for the addresses: 64 at once, from number 12 on.
+        let mut ask = vec![0xd0, 0, 0, 0];
+        ask.extend(
+            [
+                &US[..],
+                &PHONE,
+                &[0x00, 0x25, 0x00, 0xff, 0x94, 0x73],
+                &[0, 0],
+            ]
+            .concat(),
+        );
+        ask.extend([0x03, 0x00, 0x67, 0x03, 0x10, 0x00, 0x00, 0xc0, 0x00]);
+        out.clear();
+        node.heard(2, None, &ask, &mut out);
+        assert_eq!(out, []);
+        node.expects = true;
+        node.heard(3, None, &ask, &mut out);
+        let [Out::Expect(PHONE, answer)] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(answer[4..10], PHONE);
+        assert_eq!(answer[24..], [3, 1, 0x67, 0, 0, 0x03, 0x10, 0, 0]);
+        let mut heard = |node: &mut Node, seq: u16| {
+            let ip = vec![0x60, seq as u8];
+            let packet = Packet {
+                to: US,
+                from: PHONE,
+                ip,
+            };
+            let mut frame = wire::data(&packet, seq, 0);
+            frame[0] = 0x88;
+            frame.splice(24..24, [0, 0]);
+            out.clear();
+            node.heard(4, None, &frame, &mut out);
+            let ips = out.iter().map(|o| match o {
+                Out::Deliver(p) => p.ip[1],
+                o => panic!("{o:?}"),
+            });
+            ips.collect::<Vec<_>>()
+        };
+        assert_eq!(heard(&mut node, 12), [12]);
+        assert_eq!(heard(&mut node, 14), [0u8; 0]);
+        assert_eq!(heard(&mut node, 13), [13, 14]);
+        assert_eq!(heard(&mut node, 13), [0u8; 0]);
+        let stop = node.expect_nobody();
+        assert_eq!(stop[0][24..], [3, 2, 0, 0, 1, 0]);
+        assert_eq!(heard(&mut node, 20), [20]);
     }
 
     #[test]

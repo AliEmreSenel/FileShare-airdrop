@@ -41,13 +41,11 @@ meets; ok "two that aren't connected meet" $?
 to=$(sed -n 's/.*"address":"\([^"]*\)".*/\1/p' /tmp/b.out | head -1)
 pings; ok "packets arrive" $?
 data 4000; ok "4 MB arrive whole" $?
-iw dev wlan0 scan freq 5180 5220 >/dev/null; ok "someone can look for networks" $?
-sleep 0.5; [ "$(iw dev | grep -c 'channel 44')" = 0 ]; ok "the channel is left for them to join one" $?
-sleep 4.5; pings; ok "and returned to" $?
-iw dev wlan0 scan freq 5180 5200 5220 5240 5745 5765 5785 | grep -q aborted; ok "looking again so soon is cut short" $?
+iw dev wlan0 scan freq 5180 5200 5220 5240 5745 5765 5785 | grep -q aborted; ok "listing networks waits" $?
 pings; ok "and the link goes on" $?
-iw dev wlan0 scan freq 5180 5220 ssid net | grep -q aborted; [ $? = 1 ]; ok "looking for one by name isn't" $?
-sleep 6
+iw dev wlan0 scan freq 5180 5220 ssid net | grep -q aborted; [ $? = 1 ]; ok "looking for one by name doesn't" $?
+sleep 0.5; [ "$(iw dev | grep -c 'channel 44')" = 0 ]; ok "the channel is left for them to join it" $?
+sleep 4.5; pings; ok "and returned to" $?
 ip link set wlan0 down; ip link set wlan0 address 02:11:22:33:44:55; ip link set wlan0 up
 pings; ok "the station's address may change" $?
 off() { # how it's switched off and on; the link ends, and starts only once it's on

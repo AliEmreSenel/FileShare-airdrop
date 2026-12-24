@@ -101,7 +101,20 @@ impl Packet {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Heard {
     Advert(Mac, Advert),
-    Data(Mac, Vec<Packet>),
+    /// And in what order: the kind of data it is, whose frames are numbered.
+    Data(Mac, Vec<Packet>, Option<(u8, u16)>),
+    Many(Mac, Many),
+}
+
+/// Someone asks to send many frames at once, to be confirmed together (802.11's
+/// ADDBA).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Many {
+    token: u8,
+    /// The kind of data.
+    pub kind: u8,
+    /// The number of the first frame.
+    pub first: u16,
 }
 
 fn mac(b: &[u8], at: usize) -> Option<Mac> {
@@ -124,7 +137,16 @@ pub fn parse(frame: &[u8]) -> Option<Heard> {
     if mac(header, 16)? != BSSID || header[1] & 0x44 != 0 || header[22] & 0xf != 0 {
         return None;
     }
+    let seq = le16(header, 22)? >> 4;
     match header[0] {
+        0xd0 if body.starts_with(&[3, 0]) => {
+            let many = Many {
+                token: *body.get(2)?,
+                kind: (le16(body, 3)? >> 2 & 0xf) as u8,
+                first: le16(body, 7)? >> 4,
+            };
+            Some(Heard::Many(from, many))
+        }
         0xd0 => {
             let ours = body.first() == Some(&127)
                 && body.get(1..4)? == APPLE
@@ -141,18 +163,15 @@ pub fn parse(frame: &[u8]) -> Option<Heard> {
         0x08 | 0x88 if header[1] & 3 == 0 => {
             let to = mac(header, 4)?;
             if header[0] == 0x08 {
-                return Some(Heard::Data(
-                    from,
-                    packet(to, from, body)?.into_iter().collect(),
-                ));
+                let packets = packet(to, from, body)?.into_iter().collect();
+                return Some(Heard::Data(from, packets, None));
             }
             let quality = le16(body, 0)?;
+            let order = Some(((quality & 0xf) as u8, seq));
             let mut rest = &body[2..];
             if quality & 0x80 == 0 {
-                return Some(Heard::Data(
-                    from,
-                    packet(to, from, rest)?.into_iter().collect(),
-                ));
+                let packets = packet(to, from, rest)?.into_iter().collect();
+                return Some(Heard::Data(from, packets, order));
             }
             // Several packets in one frame, each padded to four bytes.
             let mut packets = Vec::new();
@@ -162,7 +181,7 @@ pub fn parse(frame: &[u8]) -> Option<Heard> {
                 packets.extend(packet(mac(rest, 0)?, mac(rest, 6)?, inner)?);
                 match rest.get((14 + len).next_multiple_of(4)..) {
                     Some(more) if !more.is_empty() => rest = more,
-                    _ => return Some(Heard::Data(from, packets)),
+                    _ => return Some(Heard::Data(from, packets, order)),
                 }
             }
             None
@@ -362,6 +381,27 @@ pub fn advertise(own: &Own, full: bool, seq: u16, now: u64) -> Vec<u8> {
     out
 }
 
+/// Yes to someone who asks to send many frames at once.
+pub fn many(to: Mac, from: Mac, seq: u16, asked: Many) -> Vec<u8> {
+    let mut out = header(0xd0, to, from, seq);
+    out.extend([3, 1, asked.token, 0, 0]);
+    // With several packets to a frame, confirmed right away, for good.
+    let how = 3 | u16::from(asked.kind) << 2 | (crate::order::WINDOW as u16) << 6;
+    out.extend(how.to_le_bytes());
+    out.extend([0, 0]);
+    out
+}
+
+/// And no longer.
+pub fn no_more(to: Mac, from: Mac, seq: u16, kind: u8) -> Vec<u8> {
+    let mut out = header(0xd0, to, from, seq);
+    out.extend([3, 2]);
+    out.extend((u16::from(kind) << 12).to_le_bytes());
+    // Unspecified.
+    out.extend([1, 0]);
+    out
+}
+
 pub fn data(packet: &Packet, seq: u16, count: u16) -> Vec<u8> {
     let mut out = header(0x08, packet.to, packet.from, seq);
     out.extend(SNAP);
@@ -464,7 +504,10 @@ mod tests {
             ip: vec![0x60, 1, 2],
         };
         let sent = data(&packet, 1, 2);
-        assert_eq!(parse(&sent), Some(Heard::Data(A, vec![packet.clone()])));
+        assert_eq!(
+            parse(&sent),
+            Some(Heard::Data(A, vec![packet.clone()], None))
+        );
         assert_eq!(
             Packet::from_ethernet(&packet.ethernet()),
             Some(packet.clone())
@@ -483,7 +526,7 @@ mod tests {
         let two = [&[0x88], &two[1..]].concat();
         assert_eq!(
             parse(&two),
-            Some(Heard::Data(A, vec![packet.clone(), packet]))
+            Some(Heard::Data(A, vec![packet.clone(), packet], Some((0, 1))))
         );
     }
 

@@ -45,6 +45,18 @@ sends nothing any more until the interface is made anew. Once
 the computer has joined, the link starts over beside that connection. With
 Wi-Fi off there is no link.
 
+An iPhone asks whether it may send many frames at once and have them confirmed
+together (802.11's *block ack*). A card confirms them only if it knows the
+sender. For an access point that's a station, so we add the iPhone as one and
+say yes. What's missing of such a batch comes again later, after others, so
+`order.rs` puts the frames back in order. Before the access point goes away,
+the iPhone is told that this is over.
+
+Desktops look for networks just to list them. That takes seconds in which
+nothing arrives, so we stop it: for a minute after the last time, and during a
+transfer for up to five. A search for one network by its name, which comes
+before joining it, always goes ahead.
+
 ### Beside a network
 
 The card stays on its network's channel, and devices visit that when it is

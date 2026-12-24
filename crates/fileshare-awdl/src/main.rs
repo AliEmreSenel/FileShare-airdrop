@@ -5,6 +5,8 @@ mod netlink;
 #[cfg(any(target_os = "linux", test))]
 mod node;
 #[cfg(any(target_os = "linux", test))]
+mod order;
+#[cfg(any(target_os = "linux", test))]
 mod pace;
 #[cfg(any(target_os = "linux", test))]
 mod wire;

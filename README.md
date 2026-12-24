@@ -45,7 +45,7 @@ device says.
   Realtek, MediaTek and Atheros ones. Tried with a Realtek RTL8852AE.
 - The card may be connected to a Wi-Fi network or not, but Wi-Fi has to be on.
   While it isn't connected and AirDrop is in use, the list of networks is
-  brought up to date once a minute only. Joining one works as ever.
+  brought up to date once a minute only, and later still during a transfer.
 
 A firewall has to let in 8771/tcp and 5353/udp on the interface `awdl0`.
 
@@ -61,7 +61,7 @@ devices that come to your network's channel are found.
 ## Remove
 
 ```sh
-sudo ~/.local/share/fileshare/modules/airdrop/setup.sh --remove
+sudo ~/.local/state/fileshare/modules/airdrop/setup.sh --remove
 fsh module remove airdrop
 ```
 

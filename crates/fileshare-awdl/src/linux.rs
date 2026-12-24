@@ -13,7 +13,7 @@ use crate::{
 };
 use serde_json::json;
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, BufRead, Read, Write},
     os::fd::{AsRawFd, OwnedFd},
     sync::mpsc,
@@ -47,6 +47,10 @@ const SCAN: u64 = 20_000_000;
 /// settings do so all the time while they're open, for seconds each, which
 /// would leave none for AirDrop.
 const LOOK_EVERY: u64 = 60_000_000;
+/// They wait while files are on their way: this long after the last of it...
+const BUSY: u64 = 3_000_000;
+/// ...but no longer than this altogether.
+const LOOK_AT_LATEST: u64 = 300_000_000;
 /// Seconds the station may be down before Wi-Fi counts as off: giving it
 /// another address takes it down for a moment.
 const DOWN: u32 = 3;
@@ -306,9 +310,12 @@ fn up() -> io::Result<()> {
             let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
             let _ = closed.send(());
         });
+        let mut node = Node::new(mac, name.trim(), channel, away, 0);
+        // It takes an access point.
+        node.expects = idle;
         let radio = Radio {
             epoch: Instant::now(),
-            node: Node::new(mac, name.trim(), channel, away, 0),
+            node,
             air: watch(air)?,
             tap: watch(tap)?,
             events: watch(events)?,
@@ -317,8 +324,10 @@ fn up() -> io::Result<()> {
             home: channel,
             back_at: None,
             anchored: idle,
-            look_at: 0,
+            look_at: LOOK_EVERY,
+            busy_until: 0,
             stopped: false,
+            expected: BTreeMap::new(),
             via,
             mac,
             unsent: VecDeque::new(),
@@ -405,6 +414,10 @@ struct Radio {
     /// stopped.
     look_at: u64,
     stopped: bool,
+    /// Until when a transfer counts as going on.
+    busy_until: u64,
+    /// Whom the card was told to expect, and by what number.
+    expected: BTreeMap<Mac, u16>,
     /// The interface that frames go out through, and its address.
     via: String,
     mac: Mac,
@@ -475,6 +488,9 @@ impl Radio {
                 n = next(&self.tap, &mut packet), if self.node.room() => {
                     if let Some(p) = Packet::from_ethernet(&packet[..n?]) {
                         let now = self.now();
+                        if !wire::multicast(p.to) {
+                            self.busy_until = now + BUSY;
+                        }
                         self.node.send(now, p);
                     }
                 }
@@ -516,7 +532,8 @@ impl Radio {
         self.node.here = 0;
         let away = match scan {
             Scan::Begun { named } => {
-                let stop = self.anchored && !named && now < self.look_at;
+                let busy = self.busy_until.min(self.look_at + LOOK_AT_LATEST);
+                let stop = self.anchored && !named && now < self.look_at.max(busy);
                 self.stopped = stop && self.wifi.stop_looking(self.station.index).is_ok();
                 SCAN
             }
@@ -526,6 +543,10 @@ impl Radio {
                 // Only once it's over: rtw89 would cut it short, and then not
                 // send anything any more.
                 if self.anchored {
+                    for f in self.node.expect_nobody() {
+                        let _ = self.transmit(&wire::with_radiotap(&f, ADVERT_RATE));
+                    }
+                    self.expected.clear();
                     self.wifi.release(index_of(ANCHOR)?)?;
                     self.anchored = false;
                 }
@@ -589,6 +610,17 @@ impl Radio {
         }
     }
 
+    /// Have the card expect frames from `mac`, if it doesn't yet.
+    fn expect(&mut self, mac: Mac) -> io::Result<()> {
+        if !self.expected.contains_key(&mac) {
+            let free = |id: &u16| self.expected.values().all(|taken| taken != id);
+            let id = (1..).find(free).expect("they're few");
+            self.wifi.expect(index_of(ANCHOR)?, mac, id)?;
+            self.expected.insert(mac, id);
+        }
+        Ok(())
+    }
+
     fn act(&mut self, out: &mut Vec<Out>) -> io::Result<()> {
         let mut changed = false;
         for o in out.drain(..) {
@@ -599,6 +631,14 @@ impl Radio {
                     _ => {}
                 },
                 Out::Data(f) => self.unsent.push_back(wire::with_radiotap(&f, DATA_RATE)),
+                Out::Expect(mac, answer) => {
+                    if let Err(e) = self.expect(mac) {
+                        eprintln!("the card can't expect many frames at once: {e}");
+                        self.node.expects = false;
+                        continue;
+                    }
+                    let _ = self.transmit(&wire::with_radiotap(&answer, ADVERT_RATE));
+                }
                 Out::Deliver(p) => {
                     let _ = netlink::write(self.tap.get_ref(), &p.ethernet());
                 }
@@ -613,6 +653,9 @@ impl Radio {
                         .links
                         .neighbour(self.index, link_local(mac), mac, false);
                     self.peers.remove(&mac);
+                    if self.expected.remove(&mac).is_some() {
+                        let _ = self.wifi.expect_no_more(index_of(ANCHOR)?, mac);
+                    }
                     changed = true;
                 }
             }

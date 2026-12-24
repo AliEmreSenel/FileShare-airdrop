@@ -251,6 +251,8 @@ const GET_INTERFACE: u8 = 5;
 const NEW_INTERFACE: u8 = 7;
 const START_AP: u8 = 15;
 const STOP_AP: u8 = 16;
+const NEW_STATION: u8 = 19;
+const DEL_STATION: u8 = 20;
 const TRIGGER_SCAN: u8 = 33;
 const NEW_SCAN_RESULTS: u8 = 34;
 const SCAN_ABORTED: u8 = 35;
@@ -265,6 +267,10 @@ const MAC: u16 = 6;
 const BEACON_INTERVAL: u16 = 12;
 const DTIM_PERIOD: u16 = 13;
 const BEACON_HEAD: u16 = 14;
+const STATION_ID: u16 = 16;
+const LISTEN_INTERVAL: u16 = 18;
+const STATION_RATES: u16 = 19;
+const STATION_FLAGS: u16 = 67;
 const BANDS: u16 = 22;
 const FREQ: u16 = 38;
 const SCAN_FREQS: u16 = 44;
@@ -283,6 +289,9 @@ const FREQ_RADAR: u16 = 5;
 const STATION: u32 = 2;
 const ACCESS_POINT: u32 = 3;
 const MONITOR: u32 = 6;
+
+/// 6 to 54 Mbit/s, in units of 500 kbit/s.
+const RATES: [u8; 8] = [0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c];
 
 /// The computer's Wi-Fi connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -450,6 +459,30 @@ impl Wifi {
             .with(SSID, b"FileShare")
             .with(BEACON_HEAD, &beacon);
         self.ask(START_AP, ACK, ask).map(drop)
+    }
+
+    /// Make the card expect frames from `mac`, as from someone connected to
+    /// that access point. Its gain is set by how strong they are then, and it
+    /// confirms many at once. `id` is a number of its own, from 1 on.
+    pub fn expect(&mut self, index: u32, mac: Mac, id: u16) -> io::Result<()> {
+        // Authorised, with kinds of data, authenticated, associated.
+        let flags: u32 = 1 << 1 | 1 << 3 | 1 << 5 | 1 << 7;
+        let ask = Attrs::default()
+            .num(IFINDEX, index)
+            .with(MAC, &mac)
+            .with(STATION_ID, &id.to_ne_bytes())
+            .with(LISTEN_INTERVAL, &1u16.to_ne_bytes())
+            .with(STATION_RATES, &RATES)
+            .with(
+                STATION_FLAGS,
+                &[flags.to_ne_bytes(), flags.to_ne_bytes()].concat(),
+            );
+        self.ask(NEW_STATION, ACK, ask).map(drop)
+    }
+
+    pub fn expect_no_more(&mut self, index: u32, mac: Mac) -> io::Result<()> {
+        let ask = Attrs::default().num(IFINDEX, index).with(MAC, &mac);
+        self.ask(DEL_STATION, ACK, ask).map(drop)
     }
 
     pub fn release(&mut self, index: u32) -> io::Result<()> {
