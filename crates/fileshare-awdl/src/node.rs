@@ -11,7 +11,7 @@
 //! of AWDL's own, if it can, never for two slots in a row. Without a
 //! connection it's on one of them all the time.
 
-use crate::pace::{Pace, TOP};
+use crate::pace::Pace;
 use crate::wire::{self, Advert, Election, Heard, Mac, Own, Packet, Sequence, SLOTS, TU};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -87,7 +87,7 @@ pub struct Node {
     /// From those who haven't introduced themselves: an answer couldn't
     /// reach them yet.
     early: VecDeque<(u64, Packet)>,
-    /// How fast others may send during visits.
+    /// How fast others may send.
     pace: Pace,
     seq: u16,
     data_count: u16,
@@ -353,7 +353,7 @@ impl Node {
             // Looking around, there's no telling: the clock isn't shared yet.
             sequence: self.slots.unwrap_or([self.here; SLOTS]),
             election: self.election,
-            fastest: self.away.map_or(TOP, |_| self.pace.level),
+            fastest: self.pace.level,
         };
         wire::advertise(&own, full, seq, now)
     }
@@ -395,6 +395,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pace::TOP;
 
     const US: Mac = [2, 0, 0, 0, 0, 1];
     const PHONE: Mac = [2, 0, 0, 0, 0, 9];

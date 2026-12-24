@@ -7,7 +7,7 @@
 //! nothing remains; the kernel sees to that even if the program is killed.
 
 use crate::{
-    netlink::{self, check, scanning, visiting, Links, Station, Wifi},
+    netlink::{self, check, scanning, visiting, Links, Scan, Station, Wifi},
     node::{Node, Out, SOCIAL},
     wire::{self, link_local, Mac, Packet},
 };
@@ -43,6 +43,10 @@ const BURST: usize = 16;
 const AFTER_SCAN: u64 = 1_500_000;
 /// Looking takes no longer than this, even if nobody says it's over.
 const SCAN: u64 = 20_000_000;
+/// How often others may look for networks just to list them. A desktop's Wi-Fi
+/// settings do so all the time while they're open, for seconds each, which
+/// would leave none for AirDrop.
+const LOOK_EVERY: u64 = 60_000_000;
 /// Seconds the station may be down before Wi-Fi counts as off: giving it
 /// another address takes it down for a moment.
 const DOWN: u32 = 3;
@@ -140,7 +144,7 @@ fn settle(wifi: &mut Wifi, station: &Station, freq: u32) -> io::Result<OwnedFd> 
     let mut event = vec![0; 16 << 10];
     while Instant::now() < until {
         match netlink::read(&events, &mut event) {
-            Ok(n) if scanning(&event[..n], station.phy) == Some(false) => break,
+            Ok(n) if scanning(&event[..n], station.phy) == Some(Scan::Over) => break,
             Err(e) if would_block(&e) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => return Err(e),
             Ok(_) => {}
@@ -288,7 +292,7 @@ fn up() -> io::Result<()> {
     } else {
         away(&mut wifi, station.phy, channel)
     };
-    let _plain = away.map(|_| Plain::new(station.phy));
+    let _plain = (idle || away.is_some()).then(|| Plain::new(station.phy));
     let events = match events {
         Some(events) => events,
         None => wifi.events(false)?,
@@ -313,6 +317,8 @@ fn up() -> io::Result<()> {
             home: channel,
             back_at: None,
             anchored: idle,
+            look_at: 0,
+            stopped: false,
             via,
             mac,
             unsent: VecDeque::new(),
@@ -395,6 +401,10 @@ struct Radio {
     back_at: Option<u64>,
     /// And whether the card is kept on it.
     anchored: bool,
+    /// When others may look for networks again, and whether they were just
+    /// stopped.
+    look_at: u64,
+    stopped: bool,
     /// The interface that frames go out through, and its address.
     via: String,
     mac: Mac,
@@ -497,17 +507,32 @@ impl Radio {
                 Some(None) => self.node.here = self.home,
                 None => {}
             }
-        } else if let Some(scanning) = scanning(event, self.station.phy) {
-            let away = if scanning { SCAN } else { AFTER_SCAN };
-            self.back_at = Some(self.now() + away);
-            self.node.here = 0;
-            // Only once it's over: rtw89 would cut it short, and then not
-            // send anything any more.
-            if !scanning && self.anchored {
-                self.wifi.release(index_of(ANCHOR)?)?;
-                self.anchored = false;
-            }
+            return Ok(());
         }
+        let Some(scan) = scanning(event, self.station.phy) else {
+            return Ok(());
+        };
+        let now = self.now();
+        self.node.here = 0;
+        let away = match scan {
+            Scan::Begun { named } => {
+                let stop = self.anchored && !named && now < self.look_at;
+                self.stopped = stop && self.wifi.stop_looking(self.station.index).is_ok();
+                SCAN
+            }
+            Scan::Over if std::mem::take(&mut self.stopped) => 0,
+            Scan::Over => {
+                self.look_at = now + LOOK_EVERY;
+                // Only once it's over: rtw89 would cut it short, and then not
+                // send anything any more.
+                if self.anchored {
+                    self.wifi.release(index_of(ANCHOR)?)?;
+                    self.anchored = false;
+                }
+                AFTER_SCAN
+            }
+        };
+        self.back_at = Some(now + away);
         Ok(())
     }
 

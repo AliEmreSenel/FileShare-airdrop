@@ -255,6 +255,7 @@ const TRIGGER_SCAN: u8 = 33;
 const NEW_SCAN_RESULTS: u8 = 34;
 const SCAN_ABORTED: u8 = 35;
 const REMAIN_ON_CHANNEL: u8 = 55;
+const ABORT_SCAN: u8 = 114;
 const CANCEL_REMAIN_ON_CHANNEL: u8 = 56;
 const WIPHY: u16 = 1;
 const IFINDEX: u16 = 3;
@@ -267,6 +268,7 @@ const BEACON_HEAD: u16 = 14;
 const BANDS: u16 = 22;
 const FREQ: u16 = 38;
 const SCAN_FREQS: u16 = 44;
+const SCAN_SSIDS: u16 = 45;
 const SSID: u16 = 52;
 const RTS_THRESHOLD: u16 = 64;
 const DURATION: u16 = 87;
@@ -420,6 +422,12 @@ impl Wifi {
         self.ask(TRIGGER_SCAN, ACK, ask).map(drop)
     }
 
+    /// End someone's look for networks early.
+    pub fn stop_looking(&mut self, station: u32) -> io::Result<()> {
+        let ask = Attrs::default().num(IFINDEX, station);
+        self.ask(ABORT_SCAN, ACK, ask).map(drop)
+    }
+
     /// Keep the card on a channel, as an access point of no network that
     /// anyone would list or could join.
     pub fn anchor(&mut self, index: u32, mac: Mac, freq: u32) -> io::Result<()> {
@@ -502,15 +510,28 @@ pub fn visiting(b: &[u8], station: u32) -> Option<Option<u32>> {
     about.last()
 }
 
-/// Whether it said that someone looks for networks with card `phy`, or no
-/// longer does.
-pub fn scanning(b: &[u8], phy: u32) -> Option<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scan {
+    /// Someone looks for networks: for one by its name, as to join it, or just
+    /// for what there is.
+    Begun {
+        named: bool,
+    },
+    Over,
+}
+
+/// What it said about looking for networks with card `phy`.
+pub fn scanning(b: &[u8], phy: u32) -> Option<Scan> {
     let about = messages(b).filter_map(|(_, _, m)| {
         let (head, m) = m.split_at_checked(4)?;
         match head[0] {
             _ if num(m, WIPHY) != Some(phy) => None,
-            TRIGGER_SCAN => Some(true),
-            NEW_SCAN_RESULTS | SCAN_ABORTED => Some(false),
+            TRIGGER_SCAN => {
+                let names = attr(m, SCAN_SSIDS).unwrap_or(&[]);
+                let named = attrs(names).any(|(_, name)| !name.is_empty());
+                Some(Scan::Begun { named })
+            }
+            NEW_SCAN_RESULTS | SCAN_ABORTED => Some(Scan::Over),
             _ => None,
         }
     });
