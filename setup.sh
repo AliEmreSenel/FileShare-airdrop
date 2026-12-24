@@ -66,6 +66,11 @@ fi
 # Nothing to build if this kernel has it already.
 if ! diff -rq "$here/linux-module" "/usr/src/$module-$version" >/dev/null 2>&1 ||
     ! dkms status "$module/$version" -k "$(uname -r)" | grep -q installed; then
+    # Some systems delete the running kernel's files when they update it.
+    if [ ! -d "/lib/modules/$(uname -r)/kernel" ]; then
+        echo "NOTE: Linux was updated. Restart the computer, then set this up again: until then it finds no iPhones on some Wi-Fi networks."
+        exit 0
+    fi
     remove_module
     cp -r "$here/linux-module" "/usr/src/$module-$version"
     if ! dkms install "$module/$version" >&2; then
