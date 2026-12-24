@@ -8,7 +8,7 @@ use crate::{
 };
 use bytes::Bytes;
 use fileshare_module::core::{
-    engine::{unique_path, Event, FileSummary},
+    engine::{place, unique_path, Event, FileSummary},
     manifest::TransferId,
     store::Status,
 };
@@ -277,9 +277,8 @@ impl AirDrop {
             if !from.exists() {
                 return Err(io::Error::other(format!("{} never arrived", item.name)));
             }
-            let to = unique_path(&dir.join(&item.name));
-            std::fs::rename(from, &to)?;
-            saved.push(to);
+            let to = place(&from, &dir.join(&item.name), |_| Ok(()));
+            saved.push(to.map_err(io::Error::other)?);
         }
         self.complete(id, saved);
         Ok(answer(StatusCode::OK, Vec::new()))
