@@ -25,7 +25,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y clang llvm
       - run: cargo clippy -p fileshare-airdrop --target wasm32-wasip2 --locked -- -D warnings
 
+  # These take long, so they run for versions only.
   proofs:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
