@@ -36,6 +36,8 @@ if [ "${1:-}" = --remove ]; then
     systemctl stop 'fileshare-awdl@*' 2>/dev/null || true
     rm -f "$units/fileshare-awdl.socket" "$units/fileshare-awdl@.service"
     rm -f "$rules" /usr/local/bin/fileshare-awdl /etc/modules-load.d/fileshare-awdl.conf
+    # systemd leaves it, and FileShare takes it for the helper.
+    rm -f /run/fileshare-awdl.sock
     systemctl daemon-reload
     remove_module
     exit 0
@@ -78,6 +80,12 @@ if ! diff -rq "$here/linux-module" "/usr/src/$module-$version" >/dev/null 2>&1 |
         exit 0
     fi
 fi
+# The other kernels this computer can start need it too.
+for kernel in /lib/modules/*/build; do
+    kernel=${kernel%/build}
+    [ -d "$kernel/kernel" ] || continue
+    dkms install "$module/$version" -k "${kernel##*/}" >&2 || true
+done
 echo fileshare_awdl >/etc/modules-load.d/fileshare-awdl.conf
 modprobe fileshare_awdl ||
     echo "NOTE: The kernel module didn't load. Restart the computer if its kernel was just updated."
