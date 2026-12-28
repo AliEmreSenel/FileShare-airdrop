@@ -17,12 +17,11 @@ mod tls;
 use async_trait::async_trait;
 use awdl::{Link, Probe, Radio};
 use fileshare_module::core::{
-    engine::{Event, TransferSummary},
-    manifest::{collect_sources, TransferId},
-    store::Status as TransferStatus,
+    engine::{walk::Walk, Event, FileSummary, Status, TransferSummary},
+    manifest::TransferId,
 };
 use fileshare_module::ipc::{
-    ledger::{cancelled, file},
+    ledger::{broken, cancelled, file},
     Decision, IpcError, Ledger, Result, TransferBridge,
 };
 use fileshare_module::{data, open, run, Act, Action, Guest, ModuleSettings, Open, Person, View};
@@ -372,41 +371,45 @@ impl AirDrop {
         Ok(())
     }
 
-    fn start_send(self: &Arc<Self>, id: TransferId, to: Device, paths: Vec<PathBuf>) -> Result<()> {
+    fn start_send(self: &Arc<Self>, to: Device, paths: Vec<PathBuf>) -> Result<TransferId> {
         let bad = |e: String| IpcError::InvalidParams(e);
         let paths = paths
             .into_iter()
             .map(std::path::absolute)
             .collect::<io::Result<Vec<_>>>()
             .map_err(|e| bad(e.to_string()))?;
-        let mut files = Vec::new();
-        for (i, src) in (collect_sources(&paths).map_err(|e| bad(e.to_string()))?)
-            .iter()
-            .enumerate()
-        {
-            let size = std::fs::metadata(&src.path)
-                .map_err(|e| bad(format!("{}: {e}", src.path.display())))?
-                .len();
-            let mut f = file(i as u32, &src.rel, size, None);
-            f.destination = Some(src.path.clone());
-            files.push(f);
+        let mut walk = Walk::new(&paths).map_err(|e| bad(e.to_string()))?;
+        let all = walk.rest().map_err(|e| bad(e.to_string()))?;
+        // It's sent as it is or not at all.
+        if let Some(why) = walk.passed.told() {
+            return Err(bad(why));
         }
+        let files = all
+            .into_iter()
+            .zip(0..)
+            .map(|((entry, path), i)| FileSummary {
+                mtime: entry.mtime,
+                destination: Some(path),
+                ..file(i, &entry.path, entry.size)
+            });
+        let files: Vec<_> = files.collect();
         if files.is_empty() {
             return Err(bad("nothing to send".into()));
         }
+        let id = TransferId::random();
         let (again, name) = ((to.id.clone(), paths.clone()), &to.name);
         let mut stop = self.ledger.sending(id, name, Some(name), files, again);
         let me = self.clone();
         tokio::spawn(async move {
             let status = tokio::select! {
                 sent = me.awake(me.push(id, &to, paths)) => match sent {
-                    Ok(true) => TransferStatus::Completed,
-                    Ok(false) => TransferStatus::Rejected { reason: "Declined".into() },
-                    Err(e) => TransferStatus::Failed { reason: e.to_string() },
+                    Ok(true) => Status::Completed,
+                    Ok(false) => Status::Rejected { reason: "Declined".into() },
+                    Err(e) => broken(e.to_string()),
                 },
                 _ = stop.changed() => cancelled(),
             };
-            if status == TransferStatus::Completed {
+            if status == Status::Completed {
                 me.ledger.update(id, |s| {
                     s.bytes_done = s.bytes_total;
                     for f in &mut s.files {
@@ -417,7 +420,7 @@ impl AirDrop {
             }
             me.ledger.finish(id, status);
         });
-        Ok(())
+        Ok(id)
     }
 
     /// Whether they were accepted; they've arrived if so.
@@ -452,8 +455,7 @@ impl AirDrop {
         send::send(there, &name_here, items, |thousandths| {
             if !accepted {
                 accepted = true;
-                self.ledger
-                    .update(id, |s| s.status = TransferStatus::Active);
+                self.ledger.update(id, |s| s.status = Status::Active);
             }
             let total = self.ledger.get(id).map_or(0, |s| s.bytes_total);
             let done = u128::from(total) * u128::from(thousandths) / 1000;
@@ -692,10 +694,8 @@ impl TransferBridge for AirDrop {
             .iter()
             .find(|d| d.id == to)
             .cloned();
-        let id = TransferId::random();
         self.me()?
-            .start_send(id, listed.unwrap_or_else(|| by_name(to)), paths)?;
-        Ok(id)
+            .start_send(listed.unwrap_or_else(|| by_name(to)), paths)
     }
 
     async fn accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()> {
@@ -714,12 +714,14 @@ impl TransferBridge for AirDrop {
         self.ledger.remove(id)
     }
 
-    async fn retry(&self, id: TransferId) -> Result<()> {
+    async fn retry(&self, id: TransferId) -> Result<TransferId> {
         let name = self.ledger.get(id)?.peer_name;
-        let (to, paths) = self.ledger.take_resend(id)?;
+        let (to, paths) = self.ledger.resend(id)?;
         let mut device = by_name(&name.unwrap_or_else(|| to.clone()));
         device.id = to;
-        self.me()?.start_send(id, device, paths)
+        let new = self.me()?.start_send(device, paths)?;
+        self.ledger.remove(id)?;
+        Ok(new)
     }
 }
 

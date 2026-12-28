@@ -8,12 +8,11 @@ use crate::{
 };
 use bytes::Bytes;
 use fileshare_module::core::{
-    engine::{place, unique_path, Event, FileSummary},
+    engine::{place, Event, FileSummary, Status},
     manifest::TransferId,
-    store::Status,
 };
 use fileshare_module::ipc::{
-    ledger::{cancelled, file},
+    ledger::{broken, cancelled, file},
     Decision,
 };
 use http_body_util::{BodyExt, Full, Limited};
@@ -96,21 +95,17 @@ impl AirDrop {
         let mut http = Builder::new();
         http.timer(TokioTimer::new()).header_read_timeout(IDLE);
         let ended = http.serve_connection(TokioIo::new(tls), service).await;
-        // Whatever ended it early, an unfinished transfer has failed.
+        // Whatever ended it early, nothing more comes.
         let state = state.into_inner().unwrap();
         let Some(id) = state.transfer else { return };
         let status = match self.ledger.get(id).map(|s| s.status) {
-            Ok(Status::AwaitingDecision) => Status::Cancelled {
-                by_local: false,
-                reason: "The sender stopped waiting".into(),
-            },
+            Ok(Status::AwaitingDecision) => broken("The sender stopped waiting"),
             Ok(Status::Active) => {
                 tracing::debug!(?ended, "AirDrop connection ended early");
                 let reason = state.error;
-                Status::Failed {
-                    reason: reason
-                        .unwrap_or_else(|| "The sender stopped before everything arrived".into()),
-                }
+                broken(
+                    reason.unwrap_or_else(|| "The sender stopped before everything arrived".into()),
+                )
             }
             _ => return,
         };
@@ -162,12 +157,8 @@ impl AirDrop {
             let shown = shown.join("\n").chars().take(2000).collect();
             (links(&ask.items), Some(shown))
         } else {
-            let each = items.iter().enumerate();
-            (
-                each.map(|(i, f)| file(i as u32, &f.name, f.size, None))
-                    .collect(),
-                None,
-            )
+            let each = items.iter().zip(0..);
+            (each.map(|(f, i)| file(i, &f.name, f.size)).collect(), None)
         };
         let name = clean(&ask.sender_computer_name, 64);
         let name = if name.is_empty() {
@@ -277,7 +268,7 @@ impl AirDrop {
             if !from.exists() {
                 return Err(io::Error::other(format!("{} never arrived", item.name)));
             }
-            let to = place(&from, &dir.join(&item.name), |_| Ok(()));
+            let to = place(&from, &dir.join(&item.name));
             saved.push(to.map_err(io::Error::other)?);
         }
         self.complete(id, saved);
@@ -380,8 +371,8 @@ async fn unpack(
 }
 
 fn links(urls: &[String]) -> Vec<FileSummary> {
-    let each = urls.iter().enumerate();
-    each.map(|(i, u)| file(i as u32, &link_name(u), shortcut(u).len() as u64, None))
+    let each = urls.iter().zip(0..);
+    each.map(|(u, i)| file(i, &link_name(u), shortcut(u).len() as u64))
         .collect()
 }
 
@@ -447,9 +438,10 @@ fn save_links(dir: &Path, urls: &[String]) -> io::Result<Vec<PathBuf>> {
     std::fs::create_dir_all(dir)?;
     let mut saved = Vec::new();
     for link in urls {
-        let path = unique_path(&dir.join(link_name(link)));
-        std::fs::write(&path, shortcut(link))?;
-        saved.push(path);
+        let written = dir.join(format!(".fileshare-{}", TransferId::random()));
+        std::fs::write(&written, shortcut(link))?;
+        let path = place(&written, &dir.join(link_name(link)));
+        saved.push(path.map_err(io::Error::other)?);
     }
     Ok(saved)
 }

@@ -1,12 +1,12 @@
 {
-  "interface": "1.0",
+  "interface": "2.0",
   "id": "airdrop",
   "type": "transfer",
   "name": "AirDrop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Files to and from iPhones, iPads and Macs nearby. Unofficial: not made or approved by Apple.",
   "homepage": "https://github.com/AliEmreSenel/FileShare-airdrop",
-  "capabilities": ["send", "receive", "retry"],
+  "capabilities": ["send", "receive"],
   "needs": ["local-network", "bluetooth", "administrator"],
   "service": {
     "says": "Talks to Apple devices over your Wi-Fi card while it stays connected. It adds a service that runs when AirDrop is used, a rule that keeps NetworkManager off its interfaces and, if dkms is installed, a small kernel module for networks on channels Apple devices don't use.",

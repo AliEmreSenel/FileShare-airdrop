@@ -86,13 +86,8 @@ fn offer(ev: Event) -> Option<TransferSummary> {
 }
 
 fn ended(ev: Event) -> Option<TransferSummary> {
-    use TransferStatus::*;
     match ev {
-        Event::TransferUpdated { transfer }
-            if !matches!(transfer.status, Offered | AwaitingDecision | Active) =>
-        {
-            Some(transfer)
-        }
+        Event::TransferUpdated { transfer } if transfer.status.is_final() => Some(transfer),
         _ => None,
     }
 }
@@ -129,11 +124,11 @@ async fn files_and_folders_go_across_once_accepted() {
     bob.accept(o.id, Some(inbox.clone())).await.unwrap();
 
     let got = until(&mut to_bob, ended).await;
-    assert_eq!(got.status, TransferStatus::Completed);
+    assert_eq!(got.status, Status::Completed);
     assert_eq!(got.bytes_done, 5 + big.len() as u64);
     assert_eq!(got.files[0].destination, Some(inbox.join("a (1).txt")));
     let done = until(&mut to_alice, ended).await;
-    assert_eq!((done.id, done.status), (sent, TransferStatus::Completed));
+    assert_eq!((done.id, done.status), (sent, Status::Completed));
     assert_eq!(done.bytes_done, done.bytes_total);
 
     assert_eq!(std::fs::read(inbox.join("a (1).txt")).unwrap(), b"hello");
@@ -185,18 +180,18 @@ async fn declining_reaches_the_sender_who_can_try_again() {
     let o = until(&mut to_bob, offer).await;
     bob.reject(o.id).await.unwrap();
     let e = until(&mut to_alice, ended).await;
-    assert!(matches!(e.status, TransferStatus::Rejected { .. }), "{e:?}");
+    assert!(matches!(e.status, Status::Rejected { .. }), "{e:?}");
     assert!(!tmp.path().join("bob/inbox").exists());
 
     // The sender can leave while the other side is being asked.
-    alice.retry(id).await.unwrap();
+    let id = alice.retry(id).await.unwrap();
     let o = until(&mut to_bob, offer).await;
     alice.cancel(id).await.unwrap();
     let e = until(&mut to_bob, |ev| ended(ev).filter(|t| t.id == o.id)).await;
     assert!(
         matches!(
             e.status,
-            TransferStatus::Cancelled {
+            Status::Cancelled {
                 by_local: false,
                 ..
             }
@@ -232,11 +227,20 @@ async fn stopping_midway_leaves_nothing_behind() {
     bob.cancel(o.id).await.unwrap();
     let e = until(&mut to_bob, ended).await;
     assert!(
-        matches!(e.status, TransferStatus::Cancelled { by_local: true, .. }),
+        matches!(e.status, Status::Cancelled { by_local: true, .. }),
         "{e:?}"
     );
     let e = until(&mut to_alice, ended).await;
-    assert!(matches!(e.status, TransferStatus::Failed { .. }), "{e:?}");
+    assert!(
+        matches!(
+            e.status,
+            Status::Cancelled {
+                by_local: false,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
     assert_eq!(std::fs::read_dir(inbox).unwrap().count(), 0);
 }
 
@@ -257,7 +261,7 @@ async fn links_are_saved_as_shortcuts() {
     };
     let (sent, got) = tokio::join!(send, take);
     assert!(sent.unwrap());
-    assert_eq!(got.status, TransferStatus::Completed);
+    assert_eq!(got.status, Status::Completed);
     let saved = std::fs::read_to_string(tmp.path().join("bob/inbox/example.com.url")).unwrap();
     assert!(saved.contains(&format!("URL={url}")), "{saved}");
 }
